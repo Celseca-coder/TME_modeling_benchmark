@@ -1,8 +1,9 @@
 #!/usr/bin/env python
-"""Train a random forest on window pseudo-labels; score windows by P(y=1|x).
+"""Train a random forest on the bag label; score windows by P(y=1|x).
 
-There is no bag-level gradient. Metrics stay inside each region: AUROC and
-precision among the top 20% scores, both against y_w.
+Each window in a region inherits that region's label Y_r. There is no
+bag-level gradient. Metrics stay inside each region: AUROC and precision
+among the top 20% scores, both against y_w.
 
     python scripts/eval_rf_mdi_window_importance.py \
         --families composition density mixing point_pattern
@@ -27,6 +28,7 @@ from benchmark.motifs.window_extractor_eval import (
     PASS_WINDOW,
     feature_columns,
     join_features_and_labels,
+    region_label,
     within_region_auroc,
     within_region_topk,
 )
@@ -39,36 +41,40 @@ DEFAULT_FAMILIES = ("composition", "density", "mixing", "point_pattern")
 
 def evaluate_rf_mdi(
     table: pd.DataFrame,
+    y_r: pd.Series,
     families,
     n_estimators: int = 300,
     seed: int = 0,
     checkpoint_dir: str | Path | None = None,
 ) -> pd.DataFrame:
-    """Patient-level CV. Target is the window label y_w."""
+    """Patient-level CV. Every window in a region is trained with that region's Y_r."""
     feat_cols = feature_columns(table, families=families)
     if "patient_id" not in table.columns:
         raise ValueError("need patient_id for clustered CV")
+    bag_label = y_r.copy()
+    bag_label.index = bag_label.index.astype(str)
     meta = (
-        table[["region_id", "patient_id", "y_w"]]
+        table[["region_id", "patient_id"]]
         .dropna(subset=["patient_id"])
         .drop_duplicates("region_id")
+        .copy()
     )
-    has_pos = table.groupby("region_id")["y_w"].apply(lambda s: float((s == 1).any()))
-    meta = meta.set_index("region_id")
-    meta["has_pos"] = has_pos.reindex(meta.index)
-    meta = meta.reset_index()
-    folds = safe_patient_kfold(meta, 5, "patient_id", stratify_col="has_pos", seed=seed)
+    meta["region_id"] = meta["region_id"].astype(str)
+    meta["Y_r"] = meta["region_id"].map(bag_label)
+    meta = meta.loc[meta["Y_r"].isin([0.0, 1.0])].copy()
+    folds = safe_patient_kfold(meta, 5, "patient_id", stratify_col="Y_r", seed=seed)
     if not folds:
         raise ValueError("not enough patients for CV")
     rows = []
     for k, (tr_regs, va_regs) in enumerate(folds):
-        tr = table[table["region_id"].isin(set(map(str, tr_regs)))]
-        va = table[table["region_id"].isin(set(map(str, va_regs)))].copy()
-        labeled = tr.loc[tr["y_w"].isin([0.0, 1.0])].copy()
-        if labeled.empty or labeled["y_w"].nunique() < 2:
+        tr = table[table["region_id"].astype(str).isin(set(map(str, tr_regs)))].copy()
+        va = table[table["region_id"].astype(str).isin(set(map(str, va_regs)))].copy()
+        tr["y_bag"] = tr["region_id"].astype(str).map(bag_label)
+        labeled = tr.loc[tr["y_bag"].isin([0.0, 1.0])].copy()
+        if labeled.empty or labeled["y_bag"].nunique() < 2:
             continue
         Xtr = labeled[feat_cols].set_index(labeled["row_id"])
-        ytr = labeled.set_index("row_id")["y_w"].astype(float)
+        ytr = labeled.set_index("row_id")["y_bag"].astype(float)
         model = RandomForestModel(seed=seed + k, n_estimators=n_estimators).fit(Xtr, ytr)
         from benchmark.motifs.checkpoints import rf_payload, save_fold
         save_fold(checkpoint_dir, k, rf_payload(model))
@@ -102,7 +108,9 @@ def main() -> None:
         motifs = [args.motif] if args.motif else list(selected_motifs_for(dataset))
         for motif in motifs:
             tab = join_features_and_labels(feats, wins, motif, bags)
-            fold = evaluate_rf_mdi(tab, families, n_estimators=args.n_estimators)
+            fold = evaluate_rf_mdi(
+                tab, region_label(bags, motif), families, n_estimators=args.n_estimators,
+            )
             if fold.empty:
                 auroc = pwr = prev = float("nan")
                 n_regions = n_folds = 0

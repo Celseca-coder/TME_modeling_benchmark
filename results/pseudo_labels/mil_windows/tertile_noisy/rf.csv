@@ -1,0 +1,11 @@
+dataset,motif,feature_group,method,n_windows,n_labeled,auroc_window_mean,precision_at_20,n_regions_scored,n_folds,pass_window,pass_precision_at_20
+bc_jackson2020,tumor_high,composition+density+mixing+point_pattern,rf_mdi,117026,101219,0.780370936302804,0.7257348527367625,665,5,True,True
+bc_jackson2020,t_tumor_mixing,composition+density+mixing+point_pattern,rf_mdi,117026,18174,0.5738146094190919,0.6035793916836024,277,5,False,False
+bc_jackson2020,cd8_tumor_contact,composition+density+mixing+point_pattern,rf_mdi,117026,18256,0.5498751481166098,0.6031894948721087,291,5,False,False
+bc_jackson2020,macrophage_tumor_niche,composition+density+mixing+point_pattern,rf_mdi,117026,5087,0.5300049689367592,0.5351886135000354,116,5,False,False
+bc_jackson2020,apc_t_contact,composition+density+mixing+point_pattern,rf_mdi,117026,5351,0.5398396327074686,0.5770209866358685,102,5,False,False
+hnc_wu2022,cd8_clustering,composition+density+mixing+point_pattern,rf_mdi,74614,18673,0.5319915897036798,0.5307120583537934,212,5,False,False
+hnc_wu2022,immune_exclusion,composition+density+mixing+point_pattern,rf_mdi,74314,16698,0.5820291225179833,0.6203522328115806,198,5,False,False
+bc_metabric_ali2020,tumor_stroma_mixing,composition+density+mixing+point_pattern,rf_mdi,48619,24268,0.5970264742146056,0.5998979276950023,311,5,False,False
+bc_metabric_ali2020,interface_immune,composition+density+mixing+point_pattern,rf_mdi,48619,5293,0.596030762474361,0.6153938799491406,125,5,False,False
+tnbc_wang2023,cd8_high,composition+density+mixing+point_pattern,rf_mdi,75495,74271,0.7682085186228379,0.7342286114562926,766,5,True,True

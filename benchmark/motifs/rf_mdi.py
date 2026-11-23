@@ -1,4 +1,4 @@
-"""Window scores from a random forest trained on window pseudo-labels."""
+"""Window scores from a random forest trained on the bag label."""
 from __future__ import annotations
 
 import numpy as np

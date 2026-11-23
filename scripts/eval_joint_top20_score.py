@@ -137,7 +137,7 @@ def run_rf() -> list[dict]:
         feats, wins, bags = _load(dataset)
         for motif in selected_motifs_for(dataset):
             tab = join_features_and_labels(feats, wins, motif, bags)
-            fold = evaluate_rf_mdi(tab, FAMILIES)
+            fold = evaluate_rf_mdi(tab, region_label(bags, motif), FAMILIES)
             rec = _row(dataset, motif, "rf_mdi", fold)
             rows.append(rec)
             print(rec, flush=True)

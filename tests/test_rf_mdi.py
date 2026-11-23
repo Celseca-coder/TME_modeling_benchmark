@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 
 from benchmark.models.forest import RandomForestModel
-from benchmark.motifs.rf_mdi import mdi_window_scores
+from benchmark.motifs.rf_mdi import rf_window_scores
 
 
 class RfMdiTest(unittest.TestCase):

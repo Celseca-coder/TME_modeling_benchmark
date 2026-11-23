@@ -4,9 +4,11 @@
 Patient 5-fold, joint composition+density+mixing+point_pattern features,
 AUROC and precision among the top 20% scored windows.
 
-L1 MIL, gated attention, window MLP, and Additive MIL train on the region
-label Y_r. RF trains on the previously calculated window label y_w and
-scores each window with P(y=1|x). Window metrics always use y_w.
+L1 MIL, gated attention, window MLP, Additive MIL, RF, the window GNN, and
+Grad-CAM train on the region label Y_r. RF gives every window its region's
+label. Grad-CAM scores windows from the last convolutional map, and its
+leave-one-out column is the drop in bag probability. Window metrics always
+use y_w.
 
     python scripts/eval_extreme20_window_importance.py --method all
     python scripts/eval_extreme20_window_importance.py --method lasso
@@ -25,7 +27,7 @@ sys.path.insert(0, str(_CODE))
 
 from benchmark.features.local_window import combo_name  # noqa: E402
 from benchmark.motifs.source_select import SELECTED_MOTIF_SOURCES  # noqa: E402
-from benchmark.motifs.checkpoints import score_tag_matches  # noqa: E402
+from benchmark.motifs.checkpoints import rf_target_matches, score_tag_matches  # noqa: E402
 from benchmark.motifs.window_extractor_eval import (  # noqa: E402
     PASS_PRECISION_AT,
     PASS_WINDOW,
@@ -39,7 +41,12 @@ FEATURE_DIR = Path(
     "/autofs/nas8/tywang/tjzou/TME_modeling_benchmark/results/pseudo_labels/mil_windows/features"
 )
 DEFAULT_FAMILIES = ("composition", "density", "mixing", "point_pattern")
-METHODS = ("lasso", "gated", "mlp", "rf", "additive")
+METHODS = ("lasso", "gated", "mlp", "rf", "additive", "window_gnn", "gradcam")
+# TODO: CytoCommunity is unsupervised and has no Y_r loss. Keep it out of
+#       METHODS and --method all. Its window score is written by
+#       scripts/eval_cytocommunity_unsupervised.py.
+# TODO: append "window_gnn" once scripts/eval_window_gnn_importance.py runs.
+#       Do not add it to --method all before the runner below is implemented.
 
 # Wide-table column order. Each gradient method reports the full-window score and LOO.
 METHOD_SPECS = (
@@ -52,12 +59,18 @@ METHOD_SPECS = (
     ("rf_mdi", "window RF MIL", "RF"),
     ("additive_mil", "Additive MIL", "Additive MIL"),
     ("additive_loo", "Additive MIL", "Additive MIL LOO"),
+    # TODO: ("window_gnn", "window GNN explainer", "GNN explainer"),
+    #       One score, φ_w. No window_gnn_loo entry and no LOO_METHOD key.
+    ("window_gnn", "window GNN explainer", "GNN explainer"),
+    ("gradcam", "window CNN Grad-CAM", "Grad-CAM"),
+    ("gradcam_loo", "window CNN Grad-CAM", "Grad-CAM LOO"),
 )
 LOO_METHOD = {
     "lasso": "lasso_loo",
     "attention": "attention_loo",
     "mlp": "mlp_loo",
     "additive_mil": "additive_loo",
+    "gradcam": "gradcam_loo",
 }
 
 
@@ -161,6 +174,13 @@ def _row_recorded(rows: list[dict], dataset: str, motif: str, method: str) -> bo
         str(row["dataset"]) == str(dataset) and str(row["motif"]) == str(motif) and str(row["method"]) == method
         for row in rows
     )
+
+
+def _rf_ready(rows: list[dict], dest: Path, dataset: str, motif: str) -> bool:
+    """A finished RF row is stale when its trees were fit on window labels."""
+    if not _checkpoints_ready(rows, dest, dataset, motif, "rf_mdi"):
+        return False
+    return rf_target_matches(checkpoint_dir(dest, dataset, motif, "rf_mdi"))
 
 
 def _scores_ready(rows: list[dict], dest: Path, dataset: str, motif: str, method: str) -> bool:
@@ -297,12 +317,12 @@ def run_rf(jobs, group, label, feature_dir, dest: Path) -> None:
 
     rows, done = _resume(dest)
     for dataset, motif in jobs:
-        if _checkpoints_ready(rows, dest, dataset, motif, "rf_mdi"):
+        if _rf_ready(rows, dest, dataset, motif):
             print(f"skip rf {dataset} {motif}", flush=True)
             continue
-        tab, _y_r = _prepare(dataset, motif, label, feature_dir)
+        tab, y_r = _prepare(dataset, motif, label, feature_dir)
         fold = evaluate_rf_mdi(
-            tab, DEFAULT_FAMILIES,
+            tab, y_r, DEFAULT_FAMILIES,
             checkpoint_dir=checkpoint_dir(dest, dataset, motif, "rf_mdi"),
         )
         rec = _row(dataset, motif, group, "rf_mdi", tab, fold)
@@ -311,6 +331,62 @@ def run_rf(jobs, group, label, feature_dir, dest: Path) -> None:
         done.add((dataset, motif, "rf_mdi"))
         _save(dest, rows)
         print(rec, flush=True)
+
+
+def run_window_gnn(jobs, group, label, feature_dir, dest: Path) -> None:
+    """Train the window GNN and score validation windows by φ.
+
+    # TODO: call scripts.eval_window_gnn_importance.evaluate_window_gnn.
+    #       Checkpoint directory: checkpoint_dir(dest, dataset, motif, "window_gnn").
+    #       Skip when window_gnn_tag_matches is true and the window_gnn row exists.
+    #       _scores_ready requires a LOO partner, so do not use it here.
+    #       Write one row with _row(..., method="window_gnn"). No LOO row.
+    """
+    from benchmark.motifs.checkpoints import window_gnn_tag_matches
+    from scripts.eval_window_gnn_importance import evaluate_window_gnn
+
+    rows, done = _resume(dest)
+    for dataset, motif in jobs:
+        ckpt = checkpoint_dir(dest, dataset, motif, "window_gnn")
+        if _row_recorded(rows, dataset, motif, "window_gnn") and window_gnn_tag_matches(ckpt):
+            print(f"skip window_gnn {dataset} {motif}", flush=True)
+            continue
+        tab, y_r = _prepare(dataset, motif, label, feature_dir)
+        fold = evaluate_window_gnn(
+            tab, y_r, DEFAULT_FAMILIES, checkpoint_dir=ckpt,
+        )
+        rec = _row(dataset, motif, group, "window_gnn", tab, fold)
+        rows = _drop_task(rows, dataset, motif, "window_gnn")
+        rows.append(rec)
+        done.add((dataset, motif, "window_gnn"))
+        _save(dest, rows)
+        print(rec, flush=True)
+
+
+def run_gradcam(jobs, group, label, feature_dir, dest: Path) -> None:
+    """Train the window CNN. Full score is Grad-CAM; LOO is the probability drop."""
+    from benchmark.motifs.checkpoints import gradcam_tag_matches
+    from scripts.eval_gradcam_window_importance import evaluate_gradcam
+
+    rows, done = _resume(dest)
+    for dataset, motif in jobs:
+        ckpt = checkpoint_dir(dest, dataset, motif, "gradcam")
+        ready = (
+            _row_recorded(rows, dataset, motif, "gradcam")
+            and _row_recorded(rows, dataset, motif, "gradcam_loo")
+            and gradcam_tag_matches(ckpt)
+        )
+        if ready:
+            print(f"skip gradcam {dataset} {motif}", flush=True)
+            continue
+        tab, y_r = _prepare(dataset, motif, label, feature_dir)
+        full, loo = evaluate_gradcam(tab, y_r, DEFAULT_FAMILIES, checkpoint_dir=ckpt)
+        rows, rec, loo_rec = _store_pair(rows, dataset, motif, group, tab, "gradcam", full, loo)
+        done.add((dataset, motif, "gradcam"))
+        done.add((dataset, motif, "gradcam_loo"))
+        _save(dest, rows)
+        print(rec, flush=True)
+        print(loo_rec, flush=True)
 
 
 def run_additive(jobs, group, label, feature_dir, dest: Path) -> None:
@@ -385,7 +461,8 @@ def write_wide(long_df: pd.DataFrame, dest: Path) -> None:
 
 def assemble(out_dir: Path) -> None:
     frames = []
-    for method in ("lasso", "gated", "mlp", "rf", "additive"):
+    for method in ("lasso", "gated", "mlp", "rf", "additive", "window_gnn", "gradcam"):
+        # TODO: also read window_gnn.csv when that runner writes it.
         path = out_dir / f"{method}.csv"
         if path.exists():
             frames.append(pd.read_csv(path))
@@ -437,6 +514,9 @@ def main() -> None:
         "mlp": run_mlp,
         "rf": run_rf,
         "additive": run_additive,
+        # TODO: "window_gnn": run_window_gnn,
+        "window_gnn": run_window_gnn,
+        "gradcam": run_gradcam,
     }
     chosen = METHODS if args.method == "all" else (args.method,)
     for method in chosen:

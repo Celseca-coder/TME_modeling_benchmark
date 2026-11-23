@@ -65,11 +65,31 @@ run_job "tertile noisy" \
     --bag-dir "$TERTILE_BAG" \
     --out-dir "$OUT/tertile_noisy"
 
+# TODO: add a window_gnn job per pack after eval_window_gnn_importance.py runs.
+#       Directed packs: scripts/eval_extreme20_window_importance.py --method window_gnn
+#       Undirected packs: scripts/eval_nodirect_1in3_window_importance.py --method window_gnn
+#       Do not fold it into --method all until run_window_gnn is registered.
+run_job "extreme20 noisy window_gnn" \
+    scripts/eval_extreme20_window_importance.py --method window_gnn --label noisy
+run_job "tertile noisy window_gnn" \
+    scripts/eval_extreme20_window_importance.py --method window_gnn --label noisy \
+    --window-dir "$TERTILE_WINDOW" \
+    --bag-dir "$TERTILE_BAG" \
+    --out-dir "$OUT/tertile_noisy"
+
+run_job "extreme20 noisy gradcam" \
+    scripts/eval_extreme20_window_importance.py --method gradcam --label noisy
+run_job "tertile noisy gradcam" \
+    scripts/eval_extreme20_window_importance.py --method gradcam --label noisy \
+    --window-dir "$TERTILE_WINDOW" \
+    --bag-dir "$TERTILE_BAG" \
+    --out-dir "$OUT/tertile_noisy"
+
 for pack in 1in3 1in5; do
     stash_once "$OUT/nodirect_${pack}_noisy"
     run_job "nodirect ${pack} noisy" \
         scripts/eval_nodirect_1in3_window_importance.py \
-        --pack "$pack" --method attention rf --label noisy
+        --pack "$pack" --method attention rf window_gnn gradcam --label noisy
 done
 
 echo "all packs finished $(date '+%F %T')"

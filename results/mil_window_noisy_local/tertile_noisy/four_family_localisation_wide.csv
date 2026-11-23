@@ -1,0 +1,12 @@
+,,,window L1 MIL,window L1 MIL,window L1 MIL,window L1 MIL,Gated Attention MIL,Gated Attention MIL,Gated Attention MIL,Gated Attention MIL,window MLP MIL,window MLP MIL,window MLP MIL,window MLP MIL,window RF MIL,window RF MIL,Additive MIL,Additive MIL,Additive MIL,Additive MIL,,
+task,n_windows,n_labeled,Lasso (AUROC),Lasso (precision_at_20),Lasso LOO (AUROC),Lasso LOO (precision_at_20),attention (AUROC),attention (precision_at_20),attention LOO (AUROC),attention LOO (precision_at_20),MLP (AUROC),MLP (precision_at_20),MLP LOO (AUROC),MLP LOO (precision_at_20),RF (AUROC),RF (precision_at_20),Additive MIL (AUROC),Additive MIL (precision_at_20),Additive MIL LOO (AUROC),Additive MIL LOO (precision_at_20),Highest Method (AUROC),Highest Method (precision_at_20)
+tumor_high (bc_jackson2020),117026,101219,0.674,0.651,0.674,0.651,0.719,0.684,0.800,0.748,0.798,0.744,0.798,0.744,0.824,0.756,0.545,0.527,0.617,0.602,RF,RF
+t_tumor_mixing (bc_jackson2020),117026,18174,0.554,0.577,0.554,0.577,0.529,0.563,0.560,0.594,0.565,0.596,0.565,0.596,0.775,0.792,0.496,0.528,0.537,0.563,RF,RF
+cd8_tumor_contact (bc_jackson2020),117026,18256,0.543,0.570,0.543,0.570,0.530,0.570,0.559,0.609,0.562,0.596,0.562,0.596,0.783,0.803,0.508,0.542,0.522,0.555,RF,RF
+macrophage_tumor_niche (bc_jackson2020),117026,5087,0.539,0.518,0.539,0.518,0.529,0.498,0.567,0.527,0.553,0.526,0.553,0.526,0.754,0.730,0.522,0.489,0.514,0.489,RF,RF
+apc_t_contact (bc_jackson2020),117026,5351,0.492,0.527,0.492,0.527,0.501,0.528,0.508,0.545,0.513,0.549,0.513,0.549,0.783,0.807,0.544,0.576,0.501,0.544,RF,RF
+cd8_clustering (hnc_wu2022),74614,18673,0.491,0.476,0.491,0.476,0.486,0.488,0.499,0.495,0.494,0.492,0.494,0.492,0.758,0.776,0.486,0.506,0.481,0.483,RF,RF
+immune_exclusion (hnc_wu2022),74314,16698,0.489,0.540,0.489,0.540,0.450,0.510,0.495,0.541,0.497,0.547,0.497,0.547,0.735,0.746,0.435,0.516,0.501,0.528,RF,RF
+tumor_stroma_mixing (bc_metabric_ali2020),48619,24268,0.515,0.522,0.515,0.522,0.489,0.497,0.549,0.557,0.555,0.557,0.555,0.557,0.785,0.804,0.516,0.523,0.524,0.536,RF,RF
+interface_immune (bc_metabric_ali2020),48619,5293,0.532,0.567,0.532,0.567,0.524,0.545,0.550,0.576,0.553,0.587,0.553,0.587,0.681,0.720,0.537,0.580,0.517,0.546,RF,RF
+cd8_high (tnbc_wang2023),75495,74271,0.705,0.686,0.705,0.686,0.653,0.652,0.747,0.716,0.747,0.716,0.747,0.716,0.827,0.793,0.575,0.572,0.648,0.674,RF,RF

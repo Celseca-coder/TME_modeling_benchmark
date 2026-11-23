@@ -8,9 +8,9 @@ AUROC compares extremes against the intermediate band. Precision@20 uses that
 same label.
 
 Features stay the joint composition+density+mixing+point_pattern panel.
-Attention trains on the region label Y_r. RF trains on the window label y_w
-and scores P(y=1|x). Patient 5-fold and the pass thresholds match the other
-localisation runs.
+Attention and RF both train on the region label Y_r. RF gives every window
+its region's label and scores P(y=1|x). Patient 5-fold and the pass
+thresholds match the other localisation runs.
 
     python scripts/eval_nodirect_1in3_window_importance.py --pack 1in3 --method attention rf --label noisy
     python scripts/eval_nodirect_1in3_window_importance.py --pack 1in5 --method attention rf --label noisy
@@ -32,8 +32,10 @@ from benchmark.motifs.window_extractor_eval import join_features_and_labels  # n
 from scripts.eval_extreme20_window_importance import (  # noqa: E402
     _checkpoints_ready,
     _drop_task,
+    _rf_ready,
     _resume,
     _row,
+    _row_recorded,
     _save,
     _scores_ready,
     _store_pair,
@@ -49,7 +51,8 @@ FEATURE_DIR = Path(
     "/autofs/nas8/tywang/tjzou/TME_modeling_benchmark/results/pseudo_labels/mil_windows/features"
 )
 DEFAULT_FAMILIES = ("composition", "density", "mixing", "point_pattern")
-METHODS = ("attention", "rf")
+METHODS = ("attention", "rf", "window_gnn", "gradcam")
+# TODO: append "window_gnn" when the 1in3 / 1in5 packs should score φ_w too.
 
 
 def _out_dir(pack: str, label: str) -> Path:
@@ -129,12 +132,12 @@ def run_rf(jobs, group, pack, label, feature_dir, dest: Path) -> None:
 
     rows, done = _resume(dest)
     for dataset, motif in jobs:
-        if _checkpoints_ready(rows, dest, dataset, motif, "rf_mdi"):
+        if _rf_ready(rows, dest, dataset, motif):
             print(f"skip rf {dataset} {motif}", flush=True)
             continue
-        tab, _y_r = _prepare(pack, dataset, motif, label, feature_dir)
+        tab, y_r = _prepare(pack, dataset, motif, label, feature_dir)
         fold = evaluate_rf_mdi(
-            tab, DEFAULT_FAMILIES,
+            tab, y_r, DEFAULT_FAMILIES,
             checkpoint_dir=checkpoint_dir(dest, dataset, motif, "rf_mdi"),
         )
         rec = _row(dataset, motif, group, "rf_mdi", tab, fold)
@@ -145,9 +148,64 @@ def run_rf(jobs, group, pack, label, feature_dir, dest: Path) -> None:
         print(rec, flush=True)
 
 
+def run_window_gnn(jobs, group, pack, label, feature_dir, dest: Path) -> None:
+    """Same φ score as the directed packs, on a no-direction label cut.
+
+    # TODO: prepare with _prepare, then evaluate_window_gnn on Y_r.
+    #       Metrics still use y_w. One row, method "window_gnn", no LOO.
+    #       Skip only through window_gnn_tag_matches, not _scores_ready.
+    """
+    from benchmark.motifs.checkpoints import window_gnn_tag_matches
+    from scripts.eval_window_gnn_importance import evaluate_window_gnn
+
+    rows, done = _resume(dest)
+    for dataset, motif in jobs:
+        ckpt = checkpoint_dir(dest, dataset, motif, "window_gnn")
+        if _row_recorded(rows, dataset, motif, "window_gnn") and window_gnn_tag_matches(ckpt):
+            print(f"skip window_gnn {dataset} {motif}", flush=True)
+            continue
+        tab, y_r = _prepare(pack, dataset, motif, label, feature_dir)
+        fold = evaluate_window_gnn(
+            tab, y_r, DEFAULT_FAMILIES, checkpoint_dir=ckpt,
+        )
+        rec = _row(dataset, motif, group, "window_gnn", tab, fold)
+        rows = _drop_task(rows, dataset, motif, "window_gnn")
+        rows.append(rec)
+        done.add((dataset, motif, "window_gnn"))
+        _save(dest, rows)
+        print(rec, flush=True)
+
+
+def run_gradcam(jobs, group, pack, label, feature_dir, dest: Path) -> None:
+    """Grad-CAM and its probability-drop column on a no-direction label cut."""
+    from benchmark.motifs.checkpoints import gradcam_tag_matches
+    from scripts.eval_gradcam_window_importance import evaluate_gradcam
+
+    rows, done = _resume(dest)
+    for dataset, motif in jobs:
+        ckpt = checkpoint_dir(dest, dataset, motif, "gradcam")
+        ready = (
+            _row_recorded(rows, dataset, motif, "gradcam")
+            and _row_recorded(rows, dataset, motif, "gradcam_loo")
+            and gradcam_tag_matches(ckpt)
+        )
+        if ready:
+            print(f"skip gradcam {dataset} {motif}", flush=True)
+            continue
+        tab, y_r = _prepare(pack, dataset, motif, label, feature_dir)
+        full, loo = evaluate_gradcam(tab, y_r, DEFAULT_FAMILIES, checkpoint_dir=ckpt)
+        rows, rec, loo_rec = _store_pair(rows, dataset, motif, group, tab, "gradcam", full, loo)
+        done.add((dataset, motif, "gradcam"))
+        done.add((dataset, motif, "gradcam_loo"))
+        _save(dest, rows)
+        print(rec, flush=True)
+        print(loo_rec, flush=True)
+
+
 def assemble(out_dir: Path) -> None:
     frames = []
-    for name in ("attention", "rf"):
+    for name in ("attention", "rf", "window_gnn", "gradcam"):
+        # TODO: include "window_gnn" once run_window_gnn writes its CSV.
         path = out_dir / f"{name}.csv"
         if path.exists():
             frames.append(pd.read_csv(path))
@@ -182,7 +240,13 @@ def main() -> None:
     if not jobs:
         raise SystemExit("no tasks selected")
     feature_dir = Path(args.feature_dir)
-    runners = {"attention": run_attention, "rf": run_rf}
+    runners = {
+        "attention": run_attention,
+        "rf": run_rf,
+        # TODO: "window_gnn": run_window_gnn,
+        "window_gnn": run_window_gnn,
+        "gradcam": run_gradcam,
+    }
     chosen = [method for method in METHODS if method in args.method]
     for method in chosen:
         print(

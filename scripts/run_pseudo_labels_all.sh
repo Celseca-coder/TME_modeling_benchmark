@@ -68,3 +68,8 @@ done
 
 "$PY" scripts/select_motif_panel.py --benchmark "$BENCH"
 echo "Done. See results/motif_screening/"
+
+# TODO: unsupervised CytoCommunity is a separate pass. It does not use the
+#       motif pseudo labels as a training target. Run
+#       scripts/eval_cytocommunity_unsupervised.py per dataset after the
+#       functions it calls are implemented. Do not append it to the loop above.
