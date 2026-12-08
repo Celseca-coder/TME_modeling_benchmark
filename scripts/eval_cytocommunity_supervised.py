@@ -5,11 +5,16 @@ Each motif is its own task. Patients are split five ways. The shared graph
 model trains on Y_r. Test windows are scored by s_w and compared with y_w.
 This entry is not part of --method all.
 
+One dataset uses one GPU. With more than one visible GPU the datasets run at
+the same time, one process per GPU. A single GPU keeps the original loop.
+
     python scripts/eval_cytocommunity_supervised.py --knn 5
 """
 from __future__ import annotations
 
 import argparse
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -335,6 +340,88 @@ def evaluate_task(packs, markers, bags, windows, dataset, motif, knn, args, out_
     return {"folds": fold_rows}
 
 
+def _evaluate_datasets(datasets: list[tuple[str, list[str]]], args, out_dir: Path) -> list:
+    metric_rows = []
+    for dataset, motifs in datasets:
+        print(f"start {dataset} knn={args.knn}", flush=True)
+        loaded = _load_regions(dataset, args.data_root)
+        _win_path, bag_path = _label_paths(dataset)
+        bags = pd.read_csv(bag_path)
+        bags["region_id"] = bags["region_id"].astype(str)
+        windows = pd.read_csv(
+            _win_path,
+            usecols=["region_id", "window_id", "motif_id", "label"],
+        )
+        for motif in motifs:
+            print(f"start {dataset} {motif} knn={args.knn}", flush=True)
+            result = evaluate_task(
+                loaded["regions"], loaded["markers"], bags, windows,
+                dataset, motif, args.knn, args, out_dir,
+            )
+            metric_rows.extend(result.get("folds", []))
+            print(f"done {dataset} {motif} knn={args.knn}", flush=True)
+        del loaded
+        print(f"done {dataset} knn={args.knn}", flush=True)
+    return metric_rows
+
+
+def _visible_gpu_ids() -> list[str]:
+    """Physical GPU ids this process is allowed to use. Empty means CPU."""
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is not None:
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+        if not items or items == ["-1"]:
+            return []
+        return items
+    try:
+        listed = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return []
+    return [line.strip() for line in listed.splitlines() if line.strip()]
+
+
+def _assign_datasets(
+    by_dataset: dict[str, list[str]],
+    gpu_ids: list[str],
+) -> list[tuple[str, list[tuple[str, list[str]]]]]:
+    buckets: list[list[tuple[str, list[str]]]] = [[] for _ in gpu_ids]
+    for index, dataset in enumerate(by_dataset):
+        buckets[index % len(gpu_ids)].append((dataset, by_dataset[dataset]))
+    return [
+        (gpu_id, jobs)
+        for gpu_id, jobs in zip(gpu_ids, buckets)
+        if jobs
+    ]
+
+
+def _gpu_worker(
+    gpu_id: str,
+    datasets: list[tuple[str, list[str]]],
+    args,
+    out_dir: str,
+) -> list:
+    # Set before the first CUDA call so this process only sees one card.
+    os.environ["CUDA_VISIBLE_DEVICES"] = gpu_id
+    names = [dataset for dataset, _motifs in datasets]
+    print(f"gpu {gpu_id} datasets={names}", flush=True)
+    return _evaluate_datasets(datasets, args, Path(out_dir))
+
+
+def _write_metrics(metric_rows: list, out_dir: Path, rerun: bool) -> None:
+    if not metric_rows:
+        return
+    path = out_dir / "fold_metrics.csv"
+    frame = pd.DataFrame(metric_rows)
+    if path.exists() and not rerun:
+        frame = pd.concat([pd.read_csv(path), frame], ignore_index=True)
+        frame = frame.drop_duplicates(["dataset", "motif", "knn", "fold"], keep="last")
+    frame.to_csv(path, index=False)
+    print(f"Wrote {path}", flush=True)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--knn", type=int, required=True)
@@ -360,35 +447,31 @@ def main() -> None:
     by_dataset: dict[str, list[str]] = {}
     for dataset, motif in pairs:
         by_dataset.setdefault(dataset, []).append(motif)
-    metric_rows = []
-    for dataset, motifs in by_dataset.items():
-        print(f"start {dataset} knn={args.knn}", flush=True)
-        loaded = _load_regions(dataset, args.data_root)
-        _win_path, bag_path = _label_paths(dataset)
-        bags = pd.read_csv(bag_path)
-        bags["region_id"] = bags["region_id"].astype(str)
-        windows = pd.read_csv(
-            _win_path,
-            usecols=["region_id", "window_id", "motif_id", "label"],
+    gpu_ids = _visible_gpu_ids()
+    assignments = _assign_datasets(by_dataset, gpu_ids) if len(gpu_ids) > 1 else []
+    if len(assignments) <= 1:
+        if gpu_ids:
+            os.environ["CUDA_VISIBLE_DEVICES"] = gpu_ids[0]
+        metric_rows = _evaluate_datasets(list(by_dataset.items()), args, out_dir)
+    else:
+        import multiprocessing as mp
+
+        worker_args = [
+            (gpu_id, datasets, args, str(out_dir))
+            for gpu_id, datasets in assignments
+        ]
+        print(
+            "parallel "
+            + ", ".join(
+                f"gpu {gpu_id}: {[name for name, _motifs in datasets]}"
+                for gpu_id, datasets in assignments
+            ),
+            flush=True,
         )
-        for motif in motifs:
-            print(f"start {dataset} {motif} knn={args.knn}", flush=True)
-            result = evaluate_task(
-                loaded["regions"], loaded["markers"], bags, windows,
-                dataset, motif, args.knn, args, out_dir,
-            )
-            metric_rows.extend(result.get("folds", []))
-            print(f"done {dataset} {motif} knn={args.knn}", flush=True)
-        del loaded
-        print(f"done {dataset} knn={args.knn}", flush=True)
-    if metric_rows:
-        path = out_dir / "fold_metrics.csv"
-        frame = pd.DataFrame(metric_rows)
-        if path.exists() and not args.rerun:
-            frame = pd.concat([pd.read_csv(path), frame], ignore_index=True)
-            frame = frame.drop_duplicates(["dataset", "motif", "knn", "fold"], keep="last")
-        frame.to_csv(path, index=False)
-        print(f"Wrote {path}", flush=True)
+        with mp.get_context("spawn").Pool(len(worker_args)) as pool:
+            parts = pool.starmap(_gpu_worker, worker_args)
+        metric_rows = [row for part in parts for row in part]
+    _write_metrics(metric_rows, out_dir, args.rerun)
 
 
 if __name__ == "__main__":
