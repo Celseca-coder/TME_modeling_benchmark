@@ -57,6 +57,26 @@ def mil_payload(kind: str, model) -> dict:
     }
 
 
+def protomil_payload(model) -> dict:
+    """Weights, prototypes, and the train-set scaler for one ProtoMIL fold."""
+    return {
+        "kind": "protomil",
+        "state_dict": {key: value.detach().cpu() for key, value in model._net.state_dict().items()},
+        "median": np.asarray(model._median),
+        "mean": np.asarray(model._mean),
+        "std": np.asarray(model._std),
+        "input_dim": int(model._input_dim),
+        "classes": np.asarray(model.classes_),
+        "seed": int(model.seed),
+        "lr": float(model.lr),
+        "weight_decay": float(model.weight_decay),
+        "epochs": int(model.epochs),
+        "patience": int(model.patience),
+        "loss": "ce_clst_sep",
+        "score": "contribution+loo",
+    }
+
+
 def mlp_payload(model) -> dict:
     """Weights plus the columns kept after the variance filter."""
     return {
@@ -115,8 +135,10 @@ def window_gnn_payload(model) -> dict:
 
     # TODO: kind="window_gnn", state_dict of model._net, median/mean/std,
     #       input_dim, hidden_dim, n_layers, lr, weight_decay, seed, classes.
-    #       score tag must not be "full+loo"; this method has no LOO head.
+    #       score tag must not be "full+loo". φ is the saved score.
     #       Suggested tag: score="phi".
+    # TODO: LOO is not a head of this checkpoint. It is
+    #       gnn_explainer.leave_one_out_windows, written as its own column.
     """
     if model._net is None:
         raise RuntimeError("Cannot save payload: Model has not been fitted.")

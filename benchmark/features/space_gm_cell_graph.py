@@ -1,0 +1,174 @@
+"""One cell graph per region, then a 3-hop subgraph per center cell.
+
+Official SPACE-GM graph, not a radius graph and not
+``SpaceGMGraphBuilder`` (Delaunay pruned at 50 μm, one-hot node features).
+
+Every cell is a node. Column 0 of ``c_i`` is the integer cell-type id.
+Biomarker expression, neighborhood composition, and the centroid occupy the
+remaining columns. Edges are the Delaunay triangulation of the centroids.
+An edge is ``neighbor`` when the centroid distance is below 20.76 μm and
+``distant`` otherwise. Both kinds of edge stay in the graph.
+
+The subgraph of center ``i`` keeps cells reachable in 3 hops and within 200
+pixels of ``i`` (75.5 μm at the CODEX default 0.3775 μm per pixel).
+``FeatureMask`` keeps the type id and sets every other column to 0.
+"""
+from __future__ import annotations
+
+from collections import deque
+
+import numpy as np
+from scipy.spatial import Delaunay, QhullError
+
+NEIGHBOR_EDGE_UM = 20.76
+SUBGRAPH_HOPS = 3
+SUBGRAPH_RADIUS_PX = 200.0
+CODEX_UM_PER_PIXEL = 0.3775
+
+EDGE_TYPE_MAP = {"neighbor": 0, "distant": 1}
+
+# 连边
+def _delaunay_edges(coordinates_px: np.ndarray) -> np.ndarray:
+    """Return undirected Delaunay edges as a (2, E) directed int64 array without self-loops."""
+    n_nodes = len(coordinates_px)
+    if n_nodes < 2:
+        return np.empty((2, 0), dtype=np.int64)
+    if n_nodes == 2:
+        return np.array([[0, 1], [1, 0]], dtype=np.int64)
+
+    edge_set: set[tuple[int, int]] = set()
+    try:
+        # 劳德内三角剖分
+        tri = Delaunay(coordinates_px)
+        for simplex in tri.simplices:
+            for a, b in ((0, 1), (1, 2), (2, 0)):
+                u, v = int(simplex[a]), int(simplex[b])
+                if u != v:
+                    edge_set.add((u, v))
+                    edge_set.add((v, u))
+    except QhullError:
+        # Fallback when all centroids are collinear: connect adjacent points along the line
+        order = np.lexsort((coordinates_px[:, 1], coordinates_px[:, 0]))
+        for idx in range(n_nodes - 1):
+            u, v = int(order[idx]), int(order[idx + 1])
+            edge_set.add((u, v))
+            edge_set.add((v, u))
+
+    if not edge_set:
+        return np.empty((2, 0), dtype=np.int64)
+
+    edges = sorted(edge_set)
+    return np.array(edges, dtype=np.int64).T
+
+
+def build_region_graph(
+    coordinates_px: np.ndarray,
+    cell_type_ids: np.ndarray,
+    biomarker: np.ndarray,
+    neighborhood_composition: np.ndarray,
+    microns_per_pixel: float = CODEX_UM_PER_PIXEL,
+) -> dict:
+    """Return the region graph. Keys are fixed so the GNN and the explainer agree.
+
+    # TODO: every cell is a node. Do not drop a cell because it is far from the others.
+    # TODO: column 0 of ``x`` is the integer cell-type id. Append biomarker
+    #       expression, neighborhood composition, and the centroid in pixels.
+    # TODO: edges are the Delaunay triangulation of the centroids, with no self-loops.
+    # TODO: label an edge ``neighbor`` when the centroid distance is below
+    #       ``NEIGHBOR_EDGE_UM`` and ``distant`` otherwise. Keep both labels.
+    # TODO: distance uses ``microns_per_pixel``. 20.76 μm is 55 px only at 0.3775.
+    """
+    coordinates = np.asarray(coordinates_px, dtype=np.float64)
+    n_cells = int(coordinates.shape[0])
+    type_ids = np.asarray(cell_type_ids, dtype=np.float32).reshape(n_cells, 1)
+    markers = np.zeros((n_cells, 0), dtype=np.float32) if np.asarray(biomarker).size == 0 else np.asarray(biomarker, dtype=np.float32)
+    composition = np.zeros((n_cells, 0), dtype=np.float32) if np.asarray(neighborhood_composition).size == 0 else np.asarray(neighborhood_composition, dtype=np.float32)
+    features = np.concatenate([type_ids, markers, composition, coordinates.astype(np.float32)], axis=1)
+    edges = _delaunay_edges(coordinates)
+    if edges.size == 0:
+        edge_type = np.zeros(0, dtype=np.int64)
+    else:
+        delta = coordinates[edges[0]] - coordinates[edges[1]]
+        distance_um = np.linalg.norm(delta, axis=1) * float(microns_per_pixel)
+        edge_type = np.where(distance_um < NEIGHBOR_EDGE_UM, EDGE_TYPE_MAP["neighbor"], EDGE_TYPE_MAP["distant"]).astype(np.int64)
+    return {
+        "x": features,
+        "edge_index": edges,
+        # 包含neighbor和distant
+        "edge_type": edge_type,
+        "coordinates_px": coordinates.astype(np.float32),
+    }
+
+
+def feature_mask(features: np.ndarray) -> np.ndarray:
+    """Keep the type id and set every other column to 0.
+
+    # TODO: column 0 is unchanged. Columns 1: become 0.
+    # TODO: an empty graph returns shape (0, n_features).
+    """
+    masked = np.array(features, dtype=np.float32, copy=True)
+    if masked.size == 0:
+        return masked.reshape(0, features.shape[1] if features.ndim == 2 else 0)
+    masked[:, 1:] = 0
+    return masked
+
+
+def three_hop_subgraph(
+    graph: dict,
+    center: int,
+    microns_per_pixel: float = CODEX_UM_PER_PIXEL,
+) -> dict:
+    """Induced 3-hop subgraph around ``center``.
+
+    # TODO: start at ``center`` and walk ``SUBGRAPH_HOPS`` steps on every edge,
+    #       including ``distant`` edges.
+    # TODO: drop a reached cell when its distance to ``center`` is at least
+    #       ``SUBGRAPH_RADIUS_PX`` pixels. 75.5 μm is that radius at 0.3775 μm/px.
+    # TODO: ``C`` is ``feature_mask`` applied to the rows of the kept cells.
+    # TODO: ``A`` is the induced adjacency, relabeled to this subset.
+    # TODO: record ``center_local`` after relabeling. The same cell keeps the
+    #       same type id in every subgraph that contains it.
+    """
+    del microns_per_pixel  # radius below is already in pixels
+    features = graph["x"]
+    edges = graph["edge_index"]
+    n_cells = int(features.shape[0])
+    neighbors: list[list[int]] = [[] for _ in range(n_cells)]
+    if edges.size:
+        for source, target in edges.T:
+            neighbors[int(source)].append(int(target))
+    seen = {int(center)}
+    frontier = [int(center)]
+    for _ in range(SUBGRAPH_HOPS):
+        nxt: list[int] = []
+        for node in frontier:
+            for other in neighbors[node]:
+                if other not in seen:
+                    seen.add(other)
+                    nxt.append(other)
+        frontier = nxt
+    origin = graph["coordinates_px"][int(center)]
+    kept = [
+        node for node in sorted(seen)
+        if float(np.linalg.norm(graph["coordinates_px"][node] - origin)) < SUBGRAPH_RADIUS_PX
+    ]
+    if int(center) not in kept:
+        kept.append(int(center))
+        kept.sort()
+    global_index = np.asarray(kept, dtype=np.int64)
+    local = {int(node): index for index, node in enumerate(global_index)}
+    if edges.size:
+        pairs = [
+            (local[int(source)], local[int(target)])
+            for source, target in edges.T
+            if int(source) in local and int(target) in local
+        ]
+        induced = np.asarray(pairs, dtype=np.int64).T if pairs else np.empty((2, 0), dtype=np.int64)
+    else:
+        induced = np.empty((2, 0), dtype=np.int64)
+    return {
+        "C": feature_mask(features[global_index]),
+        "edge_index": induced,
+        "center_local": int(local[int(center)]),
+        "global_index": global_index,
+    }

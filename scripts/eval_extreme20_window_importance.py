@@ -61,7 +61,11 @@ METHOD_SPECS = (
     ("additive_loo", "Additive MIL", "Additive MIL LOO"),
     # TODO: ("window_gnn", "window GNN explainer", "GNN explainer"),
     #       One score, φ_w. No window_gnn_loo entry and no LOO_METHOD key.
+    # TODO: add ("window_gnn_loo", ...) only after
+    #       benchmark.motifs.gnn_explainer.leave_one_out_windows exists.
+    #       s_j^LOO = p_bag - p_bag,-j, recomputed on the closed 3-hop neighborhood.
     ("window_gnn", "window GNN explainer", "GNN explainer"),
+    ("window_gnn_loo", "window GNN explainer", "GNN LOO"),
     ("gradcam", "window CNN Grad-CAM", "Grad-CAM"),
     ("gradcam_loo", "window CNN Grad-CAM", "Grad-CAM LOO"),
 )
@@ -71,6 +75,7 @@ LOO_METHOD = {
     "mlp": "mlp_loo",
     "additive_mil": "additive_loo",
     "gradcam": "gradcam_loo",
+    "window_gnn": "window_gnn_loo",
 }
 
 

@@ -24,6 +24,7 @@ from benchmark.features.cell_knn_graph import knn_adjacency  # noqa: E402
 from benchmark.features.cell_phenotype import cell_type_series, phenotype_matrix_fixed  # noqa: E402
 from benchmark.models.cytocommunity import SupervisedCytoCommunity  # noqa: E402
 from benchmark.motifs.cytocommunity_ensemble import align_soft, community_mapping  # noqa: E402
+from benchmark.motifs.cytocommunity_loo import cell_loo, window_loo  # noqa: E402
 from benchmark.motifs.cytocommunity_supervised import WindowReadout, window_composition  # noqa: E402
 from benchmark.motifs.detect import coordinates_um  # noqa: E402
 from benchmark.motifs.source_select import SELECTED_MOTIF_SOURCES  # noqa: E402
@@ -42,14 +43,18 @@ def _label_paths(dataset: str) -> tuple[Path, Path]:
     )
 
 
-def _load_regions(dataset_name: str, data_root: str) -> dict:
+def _load_regions(dataset_name: str, data_root: str, region_ids: list[str] | None = None) -> dict:
     dataset = load_dataset(dataset_name, data_root=data_root)
     meta = dataset.get_metadata()
-    region_ids = [
+    available = [
         str(region_id)
         for region_id in meta["region_id"].astype(str).tolist()
         if dataset.region_dir(str(region_id)).is_dir()
     ]
+    if region_ids is not None:
+        wanted = {str(region_id) for region_id in region_ids}
+        available = [region_id for region_id in available if region_id in wanted]
+    region_ids = available
     packed = {}
     marker_names: list[str] = []
     for index, region_id in enumerate(region_ids, start=1):
@@ -231,6 +236,7 @@ def evaluate_task(packs, markers, bags, windows, dataset, motif, knn, args, out_
         labels = {region_id: float(y_r.get(region_id, np.nan)) for region_id in train_ids}
         soft_runs = []
         hard_runs = []
+        trained: list[SupervisedCytoCommunity] = []
         for run in range(args.runs):
             ckpt = task_dir / f"fold{fold_id}_run{run}.pt"
             model = SupervisedCytoCommunity(
@@ -252,9 +258,7 @@ def evaluate_task(packs, markers, bags, windows, dataset, motif, knn, args, out_
             soft, hard = _run_forward(model, packs, features, knn, train_ids + test_ids)
             soft_runs.append(soft)
             hard_runs.append(hard)
-            del model
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            trained.append(model)
         averaged = _ensemble(soft_runs, hard_runs, train_ids, args.n_communities)
         train_windows = _composition_table(packs, averaged, train_ids)
         test_windows = _composition_table(packs, averaged, test_ids)
@@ -263,6 +267,27 @@ def evaluate_task(packs, markers, bags, windows, dataset, motif, knn, args, out_
         readout.fit(_q_matrix(train_windows, args.n_communities), train_windows["region_id"].to_numpy(), train_y)
         test_windows = test_windows.copy()
         test_windows["score"] = readout.predict(_q_matrix(test_windows, args.n_communities))
+        loo_frames = []
+        for region_id in test_ids:
+            x, adjacency, _degree = _graph(packs[region_id], features[region_id], knn)
+            cell_score = cell_loo(trained, x, adjacency)
+            table = window_loo(packs[region_id]["region"], cell_score)
+            if table.empty:
+                continue
+            table.insert(0, "region_id", region_id)
+            loo_frames.append(table)
+        if loo_frames:
+            loo_table = pd.concat(loo_frames, ignore_index=True)
+            loo_table["window_id"] = loo_table["window_id"].astype(int)
+            test_windows["window_id"] = test_windows["window_id"].astype(int)
+            test_windows = test_windows.merge(
+                loo_table[["region_id", "window_id", "score_loo"]],
+                on=["region_id", "window_id"],
+                how="left",
+            )
+        del trained
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         test_windows.insert(0, "motif", motif)
         test_windows.insert(0, "dataset", dataset)
         labeled = windows[windows["motif_id"].astype(str) == motif][["region_id", "window_id", "label"]].copy()
@@ -291,6 +316,15 @@ def evaluate_task(packs, markers, bags, windows, dataset, motif, knn, args, out_
             pd.concat(cell_rows, ignore_index=True).to_csv(task_dir / f"fold{fold_id}_cells.csv", index=False)
         metrics = within_region_auroc(test_windows["y_w"], test_windows["score"], test_windows["region_id"])
         metrics.update(within_region_topk(test_windows["y_w"], test_windows["score"], test_windows["region_id"]))
+        if "score_loo" in test_windows.columns:
+            loo_metrics = within_region_auroc(
+                test_windows["y_w"], test_windows["score_loo"], test_windows["region_id"],
+            )
+            loo_metrics.update(within_region_topk(
+                test_windows["y_w"], test_windows["score_loo"], test_windows["region_id"],
+            ))
+            metrics["auroc_loo"] = loo_metrics["auroc_window_mean"]
+            metrics["precision_at_20_loo"] = loo_metrics["precision_at_20"]
         metrics.update({"dataset": dataset, "motif": motif, "knn": knn, "fold": fold_id})
         fold_rows.append(metrics)
         print(

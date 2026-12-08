@@ -44,18 +44,20 @@ class _GCN(nn.Module):
     def forward(
         self, features: torch.Tensor, adjacency: torch.Tensor
     ) -> torch.Tensor:
-        n_nodes = features.shape[0]
+        # features is (N, F) or (B, N, F). Each graph adds its own self-loops.
+        n_nodes = int(adjacency.shape[-1])
         if n_nodes == 0:
-            return features.new_empty((0, self.hidden_dim))
+            return features.new_empty(features.shape[:-1] + (self.hidden_dim,))
 
         # A~ = A + I（不原地修改传入的 adjacency，避免污染外部 MinCut 用的 A）
         eye = torch.eye(n_nodes, device=adjacency.device, dtype=adjacency.dtype)
         a_tilde = adjacency + eye
 
-        # D~^{-1/2} A~ D~^{-1/2}，用广播代替构造 N×N 对角矩阵，更省显存
-        deg_tilde = a_tilde.sum(dim=1).clamp(min=1e-12)
+        # D~^{-1/2} A~ D~^{-1/2}，用广播代替构造 N×N 对角矩阵，更省显存。
+        # 有 batch 维时，每个图仍用自己的度，不和别的图混在一起。
+        deg_tilde = a_tilde.sum(dim=-1).clamp(min=1e-12)
         inv_sqrt_deg = deg_tilde.pow(-0.5)
-        norm_adj = inv_sqrt_deg.unsqueeze(1) * a_tilde * inv_sqrt_deg.unsqueeze(0)
+        norm_adj = inv_sqrt_deg.unsqueeze(-1) * a_tilde * inv_sqrt_deg.unsqueeze(-2)
 
         h = features
         for layer in self.layers:
@@ -420,6 +422,10 @@ class SupervisedCytoCommunity:
         ``mask`` has one value per cell. It multiplies the cell features and
         stays in the graph so an explainer can update it. The adjacency is
         unchanged.
+
+        # TODO: cell LOO does not use this mask. See
+        #       benchmark.motifs.cytocommunity_loo. Dropping cell i deletes its
+        #       row of X and its row and column of A, then rereads p_r.
         """
         if self._encoder is None:
             raise RuntimeError("Call fit() before region_probability().")
@@ -428,12 +434,27 @@ class SupervisedCytoCommunity:
         if mask is not None:
             cell_mask = mask.reshape(-1).to(device=self.device, dtype=torch.float32)
             x = x * cell_mask.unsqueeze(1)
-        embedding = self._encoder(x, a)
+        return self.region_probability_from_tensors(x, a)
+
+    def region_probability_from_tensors(
+        self,
+        features: torch.Tensor,
+        adjacency: torch.Tensor,
+    ) -> torch.Tensor:
+        """p_r for one graph ``(N, F)`` or a batch of graphs ``(B, N, F)``.
+
+        Tensors are already on ``self.device``. A batch item is normalized on
+        its own adjacency, the same way as a single graph.
+        """
+        if self._encoder is None or self._assignment is None or self._pooled is None or self._head is None:
+            raise RuntimeError("Call fit() before region_probability().")
+        embedding = self._encoder(features, adjacency)
         assignment = self._assignment(embedding)
-        pooled_features = assignment.T @ embedding
-        pooled_adjacency = assignment.T @ (a @ assignment)
+        pooled_features = assignment.transpose(-1, -2) @ embedding
+        pooled_adjacency = assignment.transpose(-1, -2) @ (adjacency @ assignment)
         pooled_rows = self._pooled(pooled_features, pooled_adjacency)
-        logit = self._head.logit(pooled_rows.mean(dim=0))
+        reduce_dim = 0 if features.ndim == 2 else -2
+        logit = self._head.logit(pooled_rows.mean(dim=reduce_dim))
         return torch.sigmoid(logit)
 
     def state_dict(self) -> dict:

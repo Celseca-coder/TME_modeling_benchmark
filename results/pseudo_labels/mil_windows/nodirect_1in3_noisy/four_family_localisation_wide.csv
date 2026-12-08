@@ -1,12 +1,12 @@
-,,,Gated Attention MIL,Gated Attention MIL,Gated Attention MIL,Gated Attention MIL,window RF MIL,window RF MIL,,
-task,n_windows,n_labeled,attention (AUROC),attention (precision_at_20),attention LOO (AUROC),attention LOO (precision_at_20),RF (AUROC),RF (precision_at_20),Highest Method (AUROC),Highest Method (precision_at_20)
-tumor_high (bc_jackson2020),117026,101219,0.592,0.750,0.656,0.816,0.662,0.825,RF,RF
-t_tumor_mixing (bc_jackson2020),117026,26102,0.589,0.776,0.606,0.797,0.558,0.744,attention LOO,attention LOO
-cd8_tumor_contact (bc_jackson2020),117026,26102,0.594,0.768,0.611,0.777,0.546,0.728,attention LOO,attention LOO
-macrophage_tumor_niche (bc_jackson2020),117026,7704,0.584,0.763,0.570,0.759,0.572,0.729,attention,attention
-apc_t_contact (bc_jackson2020),117026,7704,0.497,0.670,0.518,0.694,0.524,0.671,RF,attention LOO
-cd8_clustering (hnc_wu2022),74614,27841,0.487,0.673,0.478,0.665,0.504,0.676,RF,RF
-immune_exclusion (hnc_wu2022),74314,24850,0.617,0.767,0.639,0.768,0.577,0.727,attention LOO,attention LOO
-tumor_stroma_mixing (bc_metabric_ali2020),48619,35541,0.548,0.731,0.555,0.740,0.559,0.729,RF,attention LOO
-interface_immune (bc_metabric_ali2020),48619,8098,0.516,0.673,0.508,0.657,0.503,0.635,attention,attention
-cd8_high (tnbc_wang2023),75495,74271,0.608,0.663,0.616,0.669,0.607,0.653,attention LOO,attention LOO
+,,,Gated Attention MIL,Gated Attention MIL,Gated Attention MIL,Gated Attention MIL,window RF MIL,window RF MIL,window GNN explainer,window GNN explainer,window GNN explainer,window GNN explainer,window CNN Grad-CAM,window CNN Grad-CAM,window CNN Grad-CAM,window CNN Grad-CAM,,
+task,n_windows,n_labeled,attention (AUROC),attention (precision_at_20),attention LOO (AUROC),attention LOO (precision_at_20),RF (AUROC),RF (precision_at_20),GNN explainer (AUROC),GNN explainer (precision_at_20),GNN LOO (AUROC),GNN LOO (precision_at_20),Grad-CAM (AUROC),Grad-CAM (precision_at_20),Grad-CAM LOO (AUROC),Grad-CAM LOO (precision_at_20),Highest Method (AUROC),Highest Method (precision_at_20)
+tumor_high (bc_jackson2020),117026,101219,0.592,0.750,0.656,0.816,0.662,0.825,0.529,0.685,0.619,0.756,0.608,0.778,0.680,0.828,Grad-CAM LOO,Grad-CAM LOO
+t_tumor_mixing (bc_jackson2020),117026,26102,0.589,0.776,0.606,0.797,0.558,0.744,0.484,0.685,0.568,0.772,0.601,0.778,0.585,0.786,attention LOO,attention LOO
+cd8_tumor_contact (bc_jackson2020),117026,26102,0.594,0.768,0.611,0.777,0.546,0.728,0.476,0.694,0.565,0.758,0.581,0.774,0.577,0.773,attention LOO,attention LOO
+macrophage_tumor_niche (bc_jackson2020),117026,7704,0.584,0.763,0.570,0.759,0.572,0.729,0.478,0.704,0.565,0.753,0.552,0.756,0.558,0.755,attention,attention
+apc_t_contact (bc_jackson2020),117026,7704,0.497,0.670,0.518,0.694,0.524,0.671,0.496,0.650,0.517,0.673,0.517,0.676,0.529,0.696,Grad-CAM LOO,Grad-CAM LOO
+cd8_clustering (hnc_wu2022),74614,27841,0.487,0.673,0.478,0.665,0.504,0.676,0.487,0.679,0.509,0.690,0.494,0.664,0.501,0.682,GNN LOO,GNN LOO
+immune_exclusion (hnc_wu2022),74314,24850,0.617,0.767,0.639,0.768,0.577,0.727,0.508,0.665,0.517,0.658,0.590,0.756,0.628,0.786,attention LOO,Grad-CAM LOO
+tumor_stroma_mixing (bc_metabric_ali2020),48619,35541,0.548,0.731,0.555,0.740,0.559,0.729,0.510,0.694,0.542,0.724,0.557,0.743,0.555,0.747,RF,Grad-CAM LOO
+interface_immune (bc_metabric_ali2020),48619,8098,0.516,0.673,0.508,0.657,0.503,0.635,0.450,0.604,0.499,0.641,0.497,0.642,0.486,0.618,attention,attention
+cd8_high (tnbc_wang2023),75495,74271,0.608,0.663,0.616,0.669,0.607,0.653,0.536,0.575,0.572,0.609,0.569,0.623,0.609,0.657,attention LOO,attention LOO

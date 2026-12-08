@@ -6,7 +6,8 @@ Stage 1 trains on the region label ``Y_r`` with patient 5-fold
 test regions. Early stopping uses a patient slice inside the training fold.
 Stage 2 freezes the GNN and scores each validation window by ``φ_w``.
 Metrics compare ``φ_w`` with ``y_w`` through ``within_region_auroc`` and
-``within_region_topk``. There is no leave-one-out score.
+``within_region_topk``. Leave-one-out is a second score, ``window_gnn_loo``,
+and does not replace ``φ_w``.
 
 The method key is ``window_gnn``. Checkpoint files go through
 ``benchmark.motifs.checkpoints.window_gnn_payload``.
@@ -35,7 +36,7 @@ from benchmark.motifs.checkpoints import (  # noqa: E402
     window_gnn_payload,
     window_gnn_tag_matches,
 )
-from benchmark.motifs.gnn_explainer import explain_windows  # noqa: E402
+from benchmark.motifs.gnn_explainer import explain_windows, leave_one_out_windows  # noqa: E402
 from benchmark.motifs.source_select import SELECTED_MOTIF_SOURCES, selected_motifs_for  # noqa: E402
 from benchmark.motifs.window_extractor_eval import (  # noqa: E402
     PASS_PRECISION_AT,
@@ -109,9 +110,8 @@ def evaluate_window_gnn(
     # TODO: fit WindowGNNModel on the training regions. Save
     #       window_gnn_payload. Skip a finished fold only when
     #       window_gnn_tag_matches says the file is this method.
-    # TODO: on each validation region call explain_windows. The score is φ.
-    # TODO: within_region_auroc and within_region_topk against y_w.
-    #       Do not write a LOO row.
+    # The returned frame is the φ fold metrics. LOO fold metrics are attached
+    # as ``frame.attrs["loo_folds"]`` and do not replace φ.
     """
     feat_cols = feature_columns(table, families=families)
     meta = (
@@ -127,6 +127,7 @@ def evaluate_window_gnn(
         return pd.DataFrame()
     reusable = window_gnn_tag_matches(checkpoint_dir)
     rows = []
+    loo_rows = []
     for k, (tr_regs, va_regs) in enumerate(folds):
         model = _load_fold(checkpoint_dir, k) if reusable and checkpoint_dir is not None else None
         if model is None:
@@ -142,6 +143,7 @@ def evaluate_window_gnn(
             save_fold(checkpoint_dir, k, window_gnn_payload(model))
         va = table[table["region_id"].astype(str).isin(set(map(str, va_regs)))].copy()
         held = np.full(len(va), np.nan)
+        loo_values = np.full(len(va), np.nan)
         for _, group in va.groupby("region_id"):
             idx = group.sort_values("window_id").index
             bag = table.loc[idx, feat_cols].to_numpy(np.float32)
@@ -151,12 +153,70 @@ def evaluate_window_gnn(
             )
             slot = va.index.get_indexer(idx)
             held[slot] = explain_windows(model, bag, edge, seed=seed + k)
+            loo_values[slot] = leave_one_out_windows(model, bag, edge)
         score = pd.Series(held, index=va.index)
+        loo_score = pd.Series(loo_values, index=va.index)
         loc = within_region_auroc(va["y_w"], score, va["region_id"])
         loc.update(within_region_topk(va["y_w"], score, va["region_id"]))
         loc["fold"] = k
         rows.append(loc)
-    return pd.DataFrame(rows)
+        loc_loo = within_region_auroc(va["y_w"], loo_score, va["region_id"])
+        loc_loo.update(within_region_topk(va["y_w"], loo_score, va["region_id"]))
+        loc_loo["fold"] = k
+        loo_rows.append(loc_loo)
+    frame = pd.DataFrame(rows)
+    frame.attrs["loo_folds"] = pd.DataFrame(loo_rows)
+    return frame
+
+
+def evaluate_window_gnn_loo(
+    table: pd.DataFrame,
+    y_r: pd.Series,
+    families,
+    seed: int = 0,
+    checkpoint_dir: str | Path | None = None,
+) -> pd.DataFrame:
+    """Fold metrics for ``s_j^LOO`` from saved ``window_gnn`` checkpoints.
+
+    The patient split matches ``evaluate_window_gnn``. Folds without a
+    ``fold{k}.pt`` are skipped. φ is not recomputed.
+    """
+    feat_cols = feature_columns(table, families=families)
+    meta = (
+        table[["region_id", "patient_id"]]
+        .dropna(subset=["patient_id"])
+        .drop_duplicates("region_id")
+    )
+    ycol = y_r.reindex(meta["region_id"].astype(str))
+    meta = meta.loc[ycol.isin([0.0, 1.0]).to_numpy()].copy()
+    meta["Y_r"] = y_r.reindex(meta["region_id"].astype(str)).to_numpy(float)
+    folds = safe_patient_kfold(meta, 5, "patient_id", stratify_col="Y_r", seed=seed)
+    if not folds or checkpoint_dir is None:
+        return pd.DataFrame()
+    loo_rows = []
+    for k, (_tr_regs, va_regs) in enumerate(folds):
+        model = _load_fold(checkpoint_dir, k)
+        if model is None:
+            print(f"skip loo fold {k}: no checkpoint", flush=True)
+            continue
+        va = table[table["region_id"].astype(str).isin(set(map(str, va_regs)))].copy()
+        loo_values = np.full(len(va), np.nan)
+        for _, group in va.groupby("region_id"):
+            idx = group.sort_values("window_id").index
+            bag = table.loc[idx, feat_cols].to_numpy(np.float32)
+            edge = window_edge_index(
+                group.loc[idx, "cx_um"].to_numpy(float),
+                group.loc[idx, "cy_um"].to_numpy(float),
+            )
+            slot = va.index.get_indexer(idx)
+            loo_values[slot] = leave_one_out_windows(model, bag, edge)
+        loo_score = pd.Series(loo_values, index=va.index)
+        loc_loo = within_region_auroc(va["y_w"], loo_score, va["region_id"])
+        loc_loo.update(within_region_topk(va["y_w"], loo_score, va["region_id"]))
+        loc_loo["fold"] = k
+        loo_rows.append(loc_loo)
+        print(f"  loo fold {k} regions={loc_loo.get('n_regions_scored', 0)}", flush=True)
+    return pd.DataFrame(loo_rows)
 
 
 def _summary_row(
@@ -165,6 +225,7 @@ def _summary_row(
     group: str,
     fold: pd.DataFrame,
     table: pd.DataFrame | None = None,
+    method: str = METHOD,
 ) -> dict:
     """Mean of the five validation folds. Method name is ``window_gnn``.
 
@@ -189,7 +250,7 @@ def _summary_row(
         "dataset": dataset,
         "motif": motif,
         "feature_group": group,
-        "method": METHOD,
+        "method": method,
         "auroc_window_mean": auroc,
         "precision_at_20": precision,
         "score_top20_mean": score,
@@ -246,6 +307,13 @@ def main() -> None:
             summary = _summary_row(dataset, motif, group, fold, tab)
             rows.append(summary)
             print(summary, flush=True)
+            loo_fold = fold.attrs.get("loo_folds", pd.DataFrame())
+            if isinstance(loo_fold, pd.DataFrame) and not loo_fold.empty:
+                loo_summary = _summary_row(
+                    dataset, motif, group, loo_fold, tab, method="window_gnn_loo",
+                )
+                rows.append(loo_summary)
+                print(loo_summary, flush=True)
             dest = Path(args.out)
             dest.parent.mkdir(parents=True, exist_ok=True)
             pd.DataFrame(rows).to_csv(dest, index=False)

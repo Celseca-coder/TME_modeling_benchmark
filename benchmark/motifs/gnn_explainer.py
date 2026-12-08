@@ -92,3 +92,64 @@ def explain_windows(
 
     # 返回最终优化好的 φ_j
     return phi.detach().cpu().numpy()
+
+# 只有这个文件中的leave_one_out_windows中使用了该函数
+def _nodes_within_hops(edge_index: np.ndarray, n_nodes: int, hops: int) -> list[np.ndarray]:
+    """Closed neighborhood of each node. Edges are treated as undirected."""
+    neighbors: list[set[int]] = [set() for _ in range(n_nodes)]
+    if edge_index.size:
+        for source, target in np.asarray(edge_index, dtype=int).T:
+            if source == target:
+                continue
+            neighbors[int(source)].add(int(target))
+            neighbors[int(target)].add(int(source))
+    reachable: list[np.ndarray] = []
+    for start in range(n_nodes):
+        seen = {start}
+        frontier = [start]
+        for _ in range(hops):
+            nxt: list[int] = []
+            for node in frontier:
+                for other in neighbors[node]:
+                    if other not in seen:
+                        seen.add(other)
+                        nxt.append(other)
+            frontier = nxt
+        reachable.append(np.fromiter(seen, dtype=int))
+    return reachable
+
+def leave_one_out_windows(
+    model: WindowGNNModel,
+    x: np.ndarray,
+    edge_index: np.ndarray,
+) -> np.ndarray:
+    """Return ``s_j^LOO = p_bag - p_bag,-j`` of shape ``(K,)``."""
+    if model._net is None:
+        raise RuntimeError("Model is not fitted yet.")
+    count = int(len(x))
+    if count == 0:
+        return np.zeros(0, dtype=np.float64)
+    model._net.eval()
+    scaled = np.where(np.isnan(x), model._median, x)
+    scaled = (scaled - model._mean) / model._std
+    hops = int(model.n_layers)
+    neighborhoods = _nodes_within_hops(edge_index, count, hops)
+    edge_t = torch.tensor(edge_index, dtype=torch.int64, device=model.device)
+    base_t = torch.tensor(scaled, dtype=torch.float32, device=model.device)
+    with torch.no_grad():
+        # 整个region的概率和窗口的概率
+        p_bag_t, p_j_t = model._net(base_t, edge_t, mask=None)
+        cached = p_j_t.detach()
+        p_bag = float(p_bag_t.detach().cpu())
+    drops = np.empty(count, dtype=np.float64)
+    for window in range(count):
+        touched = neighborhoods[window]
+        knocked = base_t.clone()
+        knocked[window] = 0
+        with torch.no_grad():
+            _bag, replaced = model._net(knocked, edge_t, mask=None)
+        mixed = cached.clone()
+        mixed[touched] = replaced[touched]
+        p_without = p_bag + float((mixed[touched] - cached[touched]).sum().cpu()) / count
+        drops[window] = p_bag - p_without
+    return drops

@@ -28,6 +28,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+from sklearn.model_selection import train_test_split
 
 _CODE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_CODE))
@@ -54,6 +55,47 @@ def _supervised_checkpoint(supervised_dir: Path | None, knn: int, dataset: str, 
     return path if path.is_file() else None
 
 
+def _cap_regions(meta: pd.DataFrame, max_regions: int | None, seed: int) -> pd.DataFrame:
+    """Keep both classes when the raw table is larger than ``max_regions``."""
+    if max_regions is None or len(meta) <= max_regions:
+        return meta
+    rng = np.random.default_rng(seed)
+    chosen = []
+    for _label, group in meta.groupby("Y_r"):
+        take = max(1, int(round(max_regions * len(group) / len(meta))))
+        take = min(take, len(group))
+        picked = rng.choice(group.index.to_numpy(), size=take, replace=False)
+        chosen.append(group.loc[picked])
+    out = pd.concat(chosen)
+    if len(out) > max_regions:
+        out = out.sample(max_regions, random_state=seed)
+    return out
+
+
+def _splits(meta: pd.DataFrame, n_folds: int, seed: int):
+    """One patient holdout when ``n_folds`` is 1. Otherwise patient K-fold."""
+    if n_folds <= 1:
+        patients = (
+            meta.groupby("patient_id", sort=False)["Y_r"]
+            .agg(lambda values: float(pd.Series(values).mode().iloc[0]))
+        )
+        stratify = patients.to_numpy() if patients.nunique() > 1 else None
+        try:
+            train_patients, test_patients = train_test_split(
+                patients.index.to_numpy(), test_size=0.2, random_state=seed, stratify=stratify,
+            )
+        except ValueError:
+            train_patients, test_patients = train_test_split(
+                patients.index.to_numpy(), test_size=0.2, random_state=seed,
+            )
+        train_set = set(map(str, train_patients))
+        test_set = set(map(str, test_patients))
+        train = meta.loc[meta["patient_id"].astype(str).isin(train_set), "region_id"].tolist()
+        test = meta.loc[meta["patient_id"].astype(str).isin(test_set), "region_id"].tolist()
+        return [(train, test)] if train and test else None
+    return safe_patient_kfold(meta, n_folds, "patient_id", stratify_col="Y_r", seed=seed)
+
+
 def evaluate_task(packs, markers, bags, windows, dataset, motif, knn, args, out_dir: Path) -> dict:
     label_col = f"{motif}_label_v2"
     y_r = pd.to_numeric(bags.set_index("region_id")[label_col], errors="coerce")
@@ -63,7 +105,8 @@ def evaluate_task(packs, markers, bags, windows, dataset, motif, knn, args, out_
     meta = meta[meta["region_id"].isin(packs)].copy()
     meta["Y_r"] = y_r.reindex(meta["region_id"]).to_numpy(float)
     meta = meta[meta["Y_r"].isin([0.0, 1.0])]
-    folds = safe_patient_kfold(meta, 5, "patient_id", stratify_col="Y_r", seed=args.seed)
+    meta = _cap_regions(meta, args.max_regions, args.seed)
+    folds = _splits(meta, args.n_folds, args.seed)
     if not folds:
         print(f"skip {dataset} {motif}: no patient fold", flush=True)
         return {}
@@ -177,6 +220,9 @@ def main() -> None:
     parser.add_argument("--n-communities", type=int, default=10)
     parser.add_argument("--epochs", type=int, default=200)
     parser.add_argument("--steps", type=int, default=200)
+    parser.add_argument("--n-folds", type=int, default=5)
+    parser.add_argument("--max-regions", type=int, default=None)
+    parser.add_argument("--motifs", nargs="*", default=None)
     parser.add_argument("--lam", type=float, default=1e-2)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--data-root", default=DATA_ROOT)
@@ -191,7 +237,8 @@ def main() -> None:
     pairs = [
         (dataset, motif)
         for dataset, motif in SELECTED_MOTIF_SOURCES
-        if args.datasets is None or dataset in set(args.datasets)
+        if (args.datasets is None or dataset in set(args.datasets))
+        and (args.motifs is None or motif in set(args.motifs))
     ]
     out_dir = Path(args.out_dir) / f"knn{args.knn}"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -201,10 +248,22 @@ def main() -> None:
     metric_rows = []
     for dataset, motifs in by_dataset.items():
         print(f"start {dataset} knn={args.knn}", flush=True)
-        loaded = _load_regions(dataset, args.data_root)
         _win_path, bag_path = _label_paths(dataset)
         bags = pd.read_csv(bag_path)
         bags["region_id"] = bags["region_id"].astype(str)
+        region_limit = None
+        if args.max_regions is not None:
+            pieces = []
+            for motif in motifs:
+                column = f"{motif}_label_v2"
+                piece = bags[["region_id", "patient_id", column]].drop_duplicates("region_id").copy()
+                piece["Y_r"] = pd.to_numeric(piece[column], errors="coerce")
+                piece = piece[piece["Y_r"].isin([0.0, 1.0])]
+                pieces.append(piece[["region_id", "patient_id", "Y_r"]])
+            capped = _cap_regions(pd.concat(pieces, ignore_index=True).drop_duplicates("region_id"), args.max_regions, args.seed)
+            region_limit = capped["region_id"].astype(str).tolist()
+            print(f"load {len(region_limit)} regions of {dataset}", flush=True)
+        loaded = _load_regions(dataset, args.data_root, region_limit)
         windows = pd.read_csv(_win_path, usecols=["region_id", "window_id", "motif_id", "label"])
         for motif in motifs:
             print(f"start {dataset} {motif} knn={args.knn}", flush=True)

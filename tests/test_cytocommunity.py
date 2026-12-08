@@ -14,6 +14,7 @@ from benchmark.features.window_grid import Window
 from benchmark.models.cytocommunity import SupervisedCytoCommunity, mincut_loss
 from benchmark.motifs.cytocommunity_ensemble import align_soft
 from benchmark.motifs.cytocommunity_explainer import explain_cells, window_importance
+from benchmark.motifs.cytocommunity_loo import cell_loo
 from benchmark.motifs.cytocommunity_supervised import WindowReadout, window_composition
 from benchmark.motifs.cytocommunity_window import window_scores
 
@@ -126,6 +127,33 @@ class CytoCommunityTest(unittest.TestCase):
         table = window_importance(_region(), known)
         self.assertEqual(len(table), 1)
         self.assertAlmostEqual(float(table.loc[0, "score"]), 2.0, places=5)
+
+    def test_cell_loo_matches_deleting_one_cell_at_a_time(self):
+        model = SupervisedCytoCommunity(
+            n_communities=2, hidden_dim=4, epochs=2, device="cpu", seed=0,
+        )
+        regions = []
+        for label, shift in ((0.0, 0.0), (1.0, 5.0)):
+            xy = np.column_stack([np.linspace(0, 1, 6) + shift, np.zeros(6)]).astype(np.float32)
+            features = np.random.RandomState(int(label) + 1).randn(6, 3).astype(np.float32)
+            regions.append({"x": features, "xy": xy, "y": label, "knn": 1})
+        model.fit(regions)
+        features = regions[0]["x"]
+        adjacency, _degree = knn_adjacency(regions[0]["xy"], k=1)
+        n_cells = len(features)
+        base = float(model.region_probability(features, adjacency).detach().cpu())
+        serial = np.empty(n_cells, dtype=np.float64)
+        for cell in range(n_cells):
+            keep = np.ones(n_cells, dtype=bool)
+            keep[cell] = False
+            held = float(model.region_probability(features[keep], adjacency[np.ix_(keep, keep)]).detach().cpu())
+            serial[cell] = base - held
+        batched = cell_loo([model, model], features, adjacency, batch_size=2)
+        self.assertEqual(batched.shape, (n_cells,))
+        self.assertTrue(np.allclose(batched, serial.astype(np.float32), rtol=1e-5, atol=1e-6))
+        single = cell_loo([model], features[:1], adjacency[:1, :1])
+        alone = float(model.region_probability(features[:1], adjacency[:1, :1]).detach().cpu())
+        self.assertAlmostEqual(float(single[0]), alone - 0.5, places=5)
 
     def test_readout_uses_only_alpha_and_bias(self):
         composition = np.array([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 1.0]], dtype=np.float32)

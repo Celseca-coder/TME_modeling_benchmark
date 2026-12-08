@@ -149,22 +149,38 @@ def run_rf(jobs, group, pack, label, feature_dir, dest: Path) -> None:
 
 
 def run_window_gnn(jobs, group, pack, label, feature_dir, dest: Path) -> None:
-    """Same φ score as the directed packs, on a no-direction label cut.
+    """φ and leave-one-out on a no-direction label cut.
 
-    # TODO: prepare with _prepare, then evaluate_window_gnn on Y_r.
-    #       Metrics still use y_w. One row, method "window_gnn", no LOO.
-    #       Skip only through window_gnn_tag_matches, not _scores_ready.
+    A finished φ row is kept. Missing ``window_gnn_loo`` is scored from the
+    saved fold checkpoints and does not refit the GNN or the mask.
     """
     from benchmark.motifs.checkpoints import window_gnn_tag_matches
-    from scripts.eval_window_gnn_importance import evaluate_window_gnn
+    from scripts.eval_window_gnn_importance import evaluate_window_gnn, evaluate_window_gnn_loo
 
     rows, done = _resume(dest)
     for dataset, motif in jobs:
         ckpt = checkpoint_dir(dest, dataset, motif, "window_gnn")
-        if _row_recorded(rows, dataset, motif, "window_gnn") and window_gnn_tag_matches(ckpt):
+        has_phi = _row_recorded(rows, dataset, motif, "window_gnn") and window_gnn_tag_matches(ckpt)
+        has_loo = _row_recorded(rows, dataset, motif, "window_gnn_loo")
+        if has_phi and has_loo:
             print(f"skip window_gnn {dataset} {motif}", flush=True)
             continue
         tab, y_r = _prepare(pack, dataset, motif, label, feature_dir)
+        if has_phi:
+            print(f"loo {dataset} {motif}", flush=True)
+            loo_fold = evaluate_window_gnn_loo(
+                tab, y_r, DEFAULT_FAMILIES, checkpoint_dir=ckpt,
+            )
+            if loo_fold.empty:
+                print(f"skip loo {dataset} {motif}: no fold metrics", flush=True)
+                continue
+            loo_rec = _row(dataset, motif, group, "window_gnn_loo", tab, loo_fold)
+            rows = _drop_task(rows, dataset, motif, "window_gnn_loo")
+            rows.append(loo_rec)
+            done.add((dataset, motif, "window_gnn_loo"))
+            _save(dest, rows)
+            print(loo_rec, flush=True)
+            continue
         fold = evaluate_window_gnn(
             tab, y_r, DEFAULT_FAMILIES, checkpoint_dir=ckpt,
         )
@@ -172,8 +188,16 @@ def run_window_gnn(jobs, group, pack, label, feature_dir, dest: Path) -> None:
         rows = _drop_task(rows, dataset, motif, "window_gnn")
         rows.append(rec)
         done.add((dataset, motif, "window_gnn"))
+        loo_fold = fold.attrs.get("loo_folds", pd.DataFrame())
+        if isinstance(loo_fold, pd.DataFrame) and not loo_fold.empty:
+            loo_rec = _row(dataset, motif, group, "window_gnn_loo", tab, loo_fold)
+            rows = _drop_task(rows, dataset, motif, "window_gnn_loo")
+            rows.append(loo_rec)
+            done.add((dataset, motif, "window_gnn_loo"))
         _save(dest, rows)
         print(rec, flush=True)
+        if isinstance(loo_fold, pd.DataFrame) and not loo_fold.empty:
+            print(loo_rec, flush=True)
 
 
 def run_gradcam(jobs, group, pack, label, feature_dir, dest: Path) -> None:
