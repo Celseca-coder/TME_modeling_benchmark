@@ -92,4 +92,15 @@ for pack in 1in3 1in5; do
         --pack "$pack" --method attention rf window_gnn gradcam --label noisy
 done
 
+# TODO: add EVA + Embedding Probe jobs once scripts/eval_eva_probe_window_importance.py
+#       is implemented (embeddings cached once per dataset, reused across packs/motifs):
+#   run_job "extreme20 noisy eva_probe" \
+#       scripts/eval_eva_probe_window_importance.py --pack extreme20 --label noisy
+#   run_job "tertile noisy eva_probe" \
+#       scripts/eval_eva_probe_window_importance.py --pack tertile --label noisy
+#   for pack in 1in3 1in5; do
+#       run_job "nodirect ${pack} noisy eva_probe" \
+#           scripts/eval_eva_probe_window_importance.py --pack "$pack" --label noisy
+#   done
+
 echo "all packs finished $(date '+%F %T')"

@@ -31,8 +31,10 @@ from benchmark.features.space_gm_cell_graph import build_region_graph  # noqa: E
 from benchmark.models.space_gm_cell import SpaceGMCellModel  # noqa: E402
 from benchmark.motifs.source_select import SELECTED_MOTIF_SOURCES  # noqa: E402
 from benchmark.motifs.space_gm_explainer import (  # noqa: E402
+    cell_embeddings,
     explain_cells,
     leave_one_out_cells,
+    window_embeddings,
     window_scores,
 )
 from benchmark.motifs.window_extractor_eval import within_region_auroc, within_region_topk  # noqa: E402
@@ -127,12 +129,45 @@ def evaluate_task(packs, n_markers, bags, windows, dataset, motif, args, out_dir
     fold_rows = []
     for fold_id, (train_regions, test_regions) in enumerate(folds):
         score_path = task_dir / f"fold{fold_id}_windows.csv"
-        if score_path.exists() and not args.rerun:
-            fold_rows.append(_fold_metrics(pd.read_csv(score_path), dataset, motif, fold_id))
-            print(f"skip existing {score_path}", flush=True)
-            continue
+        emb_path = task_dir / f"fold{fold_id}_embeddings.csv"
+        export_embeddings = bool(getattr(args, "export_embeddings", True))
         train_ids = [str(region_id) for region_id in train_regions if str(region_id) in packs]
         test_ids = [str(region_id) for region_id in test_regions if str(region_id) in packs]
+        if score_path.exists() and not args.rerun:
+            saved = pd.read_csv(score_path)
+            fold_rows.append(_fold_metrics(saved, dataset, motif, fold_id))
+            if export_embeddings and not emb_path.exists():
+                vocabulary = _type_vocabulary(packs, train_ids)
+                n_types = max(len(vocabulary), 1)
+                n_extra = int(n_markers) + 2
+                ckpt = task_dir / f"fold{fold_id}_model.pt"
+                loaded_model = _load_model(ckpt, n_types, n_extra)
+                if loaded_model is not None:
+                    emb_frames = []
+                    for region_id in test_ids:
+                        graph = _region_graph(packs[region_id], vocabulary, n_markers)
+                        if int(graph["x"].shape[0]) == 0:
+                            continue
+                        emb = cell_embeddings(loaded_model, graph)
+                        emb_table = window_embeddings(packs[region_id]["region"], emb)
+                        if emb_table.empty:
+                            continue
+                        emb_table.insert(0, "region_id", region_id)
+                        emb_frames.append(emb_table)
+                    if emb_frames:
+                        emb_df = pd.concat(emb_frames, ignore_index=True)
+                        emb_df["window_id"] = emb_df["window_id"].astype(int)
+                        saved_attr = saved[["region_id", "window_id", "score"]].copy()
+                        saved_attr["region_id"] = saved_attr["region_id"].astype(str)
+                        saved_attr["window_id"] = saved_attr["window_id"].astype(int)
+                        saved_attr = saved_attr.rename(columns={"score": "attribution"})
+                        emb_df = emb_df.merge(saved_attr, on=["region_id", "window_id"], how="left")
+                        emb_df.insert(0, "motif", motif)
+                        emb_df.insert(0, "dataset", dataset)
+                        emb_df.to_csv(emb_path, index=False)
+                        print(f"backfilled {emb_path}", flush=True)
+            print(f"skip existing {score_path}", flush=True)
+            continue
         vocabulary = _type_vocabulary(packs, train_ids)
         n_types = max(len(vocabulary), 1)
         n_extra = int(n_markers) + 2
@@ -159,6 +194,7 @@ def evaluate_task(packs, n_markers, bags, windows, dataset, motif, args, out_dir
                 "state_dict": model.state_dict(),
             }, ckpt)
         frames = []
+        emb_frames = []
         for index, region_id in enumerate(test_ids, start=1):
             graph = graphs[region_id]
             if int(graph["x"].shape[0]) == 0:
@@ -172,6 +208,13 @@ def evaluate_task(packs, n_markers, bags, windows, dataset, motif, args, out_dir
                 continue
             table.insert(0, "region_id", region_id)
             frames.append(table)
+            # ProtoType Learning需要导出，其他的不需要导出
+            if export_embeddings:
+                emb = cell_embeddings(model, graph)
+                emb_table = window_embeddings(packs[region_id]["region"], emb, cell_mask=mask)
+                if not emb_table.empty:
+                    emb_table.insert(0, "region_id", region_id)
+                    emb_frames.append(emb_table)
             if index % 20 == 0 or index == len(test_ids):
                 print(f"  explained {index}/{len(test_ids)} {dataset} {motif} fold={fold_id}", flush=True)
         if not frames:
@@ -191,6 +234,11 @@ def evaluate_task(packs, n_markers, bags, windows, dataset, motif, args, out_dir
             how="left",
         )
         test_windows.to_csv(score_path, index=False)
+        if export_embeddings and emb_frames:
+            emb_df = pd.concat(emb_frames, ignore_index=True)
+            emb_df.insert(0, "motif", motif)
+            emb_df.insert(0, "dataset", dataset)
+            emb_df.to_csv(emb_path, index=False)
         metrics = _fold_metrics(test_windows, dataset, motif, fold_id)
         fold_rows.append(metrics)
         print(
@@ -212,6 +260,13 @@ def main() -> None:
     parser.add_argument("--datasets", nargs="*", default=None)
     parser.add_argument("--motifs", nargs="*", default=None)
     parser.add_argument("--rerun", action="store_true")
+    parser.add_argument(
+        "--no-export-embeddings",
+        dest="export_embeddings",
+        action="store_false",
+        help="Skip writing fold{k}_embeddings.csv for PrototypeLearning.",
+    )
+    parser.set_defaults(export_embeddings=True)
     parser.add_argument(
         "--out-dir",
         default=str(_CODE / "results" / "pseudo_labels" / "space_gm_cell_explainer"),

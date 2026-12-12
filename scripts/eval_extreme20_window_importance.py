@@ -45,6 +45,12 @@ METHODS = ("lasso", "gated", "mlp", "rf", "additive", "window_gnn", "gradcam")
 # TODO: CytoCommunity is unsupervised and has no Y_r loss. Keep it out of
 #       METHODS and --method all. Its window score is written by
 #       scripts/eval_cytocommunity_unsupervised.py.
+# TODO: EVA + Embedding Probe uses single-cell rasterized window images rather
+#       than the four-family tabular panel (same as CytoCommunity / cell-level
+#       SPACE-GM). Keep its standalone driver in
+#       scripts/eval_eva_probe_window_importance.py; optionally wire a
+#       run_eva_probe wrapper here (with --data-root / --eva-cache-dir /
+#       --eva-layers) if you want it assembled into the wide table.
 # TODO: append "window_gnn" once scripts/eval_window_gnn_importance.py runs.
 #       Do not add it to --method all before the runner below is implemented.
 
@@ -68,6 +74,8 @@ METHOD_SPECS = (
     ("window_gnn_loo", "window GNN explainer", "GNN LOO"),
     ("gradcam", "window CNN Grad-CAM", "Grad-CAM"),
     ("gradcam_loo", "window CNN Grad-CAM", "Grad-CAM LOO"),
+    # TODO: ("eva_probe", "EVA + Embedding Probe", "EVA probe"),
+    #       or per-layer entries ("eva_probe_layer3", ...), no LOO_METHOD key.
 )
 LOO_METHOD = {
     "lasso": "lasso_loo",
@@ -468,6 +476,7 @@ def assemble(out_dir: Path) -> None:
     frames = []
     for method in ("lasso", "gated", "mlp", "rf", "additive", "window_gnn", "gradcam"):
         # TODO: also read window_gnn.csv when that runner writes it.
+        # TODO: also read eva_probe.csv once EVA probe results are written here.
         path = out_dir / f"{method}.csv"
         if path.exists():
             frames.append(pd.read_csv(path))

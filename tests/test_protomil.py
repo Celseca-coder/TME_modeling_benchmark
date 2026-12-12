@@ -65,6 +65,16 @@ class ProtoMILTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ProtoMILModel(epochs=1, patience=0, seed=0).fit(feat, y)
 
+    def test_prototype_similarities_returns_positive_block(self):
+        model, bag = _fitted()
+        pos_sim = model.prototype_similarities(bag, positive_only=True)
+        all_sim = model.prototype_similarities(bag, positive_only=False)
+        self.assertEqual(pos_sim.shape, (len(bag), N_PROTO))
+        self.assertEqual(all_sim.shape, (len(bag), 2 * N_PROTO))
+        self.assertTrue(np.allclose(pos_sim, all_sim[:, N_PROTO:]))
+        empty = model.prototype_similarities(np.zeros((0, bag.shape[1]), dtype=np.float32))
+        self.assertEqual(empty.shape, (0, N_PROTO))
+
 
 if __name__ == "__main__":
     unittest.main()

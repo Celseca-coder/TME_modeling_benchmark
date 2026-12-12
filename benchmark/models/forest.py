@@ -37,3 +37,26 @@ class RandomForestModel(_TabularModel):
 
     def predict(self, features: pd.DataFrame) -> np.ndarray:
         return self._clf.predict_proba(self._prep_pred(features))
+# 支持从相应Fold重建
+    @classmethod
+    def from_payload(cls, payload: dict) -> "RandomForestModel":
+        from sklearn.preprocessing import StandardScaler
+
+        model = cls(
+            seed=int(payload["seed"]),
+            n_estimators=int(payload["n_estimators"]),
+            max_features=payload["max_features"],
+            class_weight=payload["class_weight"],
+        )
+        model._clf = payload["classifier"]
+        model._median = payload["median"]
+        model._keep = list(payload["keep"])
+        scaler = StandardScaler()
+        scaler.mean_ = np.asarray(payload["scaler_mean"], dtype=np.float64)
+        scaler.scale_ = np.asarray(payload["scaler_scale"], dtype=np.float64)
+        scaler.var_ = scaler.scale_ ** 2
+        scaler.n_features_in_ = int(len(model._keep))
+        scaler.feature_names_in_ = np.asarray(model._keep, dtype=object)
+        model._scaler = scaler
+        model.classes_ = np.asarray(payload["classes"])
+        return model

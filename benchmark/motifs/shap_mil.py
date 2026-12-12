@@ -137,3 +137,161 @@ def shap_window_importance(
     for w in players:
         phi[int(w)] /= n_samples
     return phi
+
+
+def feature_shap_vectors(
+    model,
+    features: pd.DataFrame,
+    *,
+    background: pd.DataFrame | None = None,
+    n_samples: int = 16,
+    seed: int = 0,
+) -> np.ndarray:
+    """Per-window feature-attribution vectors ``phi_i`` of shape ``(N, F)`` for a tabular model.
+
+    For ``RandomForestModel`` (or any ``_TabularModel`` exposing ``_clf``,
+    ``_keep``, ``_prep_pred``, and ``classes_``), uses ``shap.TreeExplainer``
+    when the optional ``shap`` package is installed, and otherwise falls back
+    to deterministic Monte Carlo permutation feature Shapley values on the
+    preprocessed feature matrix (zero external dependencies).
+    """
+    n_rows = int(len(features))
+    keep = list(model._keep)
+    n_feat = int(len(keep))
+    if n_rows == 0 or n_feat == 0:
+        return np.zeros((n_rows, n_feat), dtype=np.float64)
+
+    x_mat = np.asarray(model._prep_pred(features), dtype=np.float64)
+    classes = list(model.classes_)
+    if 1 in classes:
+        pos_col = classes.index(1)
+    elif 1.0 in classes:
+        pos_col = classes.index(1.0)
+    else:
+        pos_col = len(classes) - 1
+
+    try:
+        import shap  # type: ignore[import-not-found]
+
+        explainer = shap.TreeExplainer(model._clf)
+        raw = explainer.shap_values(x_mat)
+        if isinstance(raw, list):
+            arr = np.asarray(raw[pos_col], dtype=np.float64)
+        else:
+            arr = np.asarray(raw, dtype=np.float64)
+            if arr.ndim == 3:
+                arr = arr[:, :, pos_col]
+        if arr.shape == (n_rows, n_feat):
+            return arr
+    except Exception:
+        pass
+
+    bg_source = x_mat if background is None or len(background) == 0 else np.asarray(model._prep_pred(background), dtype=np.float64)
+    rng = np.random.default_rng(int(seed))
+    n_bg = int(bg_source.shape[0])
+    samples = max(int(n_samples), 1)
+    phi = np.zeros((n_rows, n_feat), dtype=np.float64)
+    for _ in range(samples):
+        bg_idx = rng.integers(0, n_bg, size=n_rows)
+        current = bg_source[bg_idx].copy()
+        prev = np.asarray(model._clf.predict_proba(current), dtype=np.float64)[:, pos_col]
+        order = rng.permutation(n_feat)
+        for feat_idx in order:
+            j = int(feat_idx)
+            current[:, j] = x_mat[:, j]
+            nxt = np.asarray(model._clf.predict_proba(current), dtype=np.float64)[:, pos_col]
+            phi[:, j] += nxt - prev
+            prev = nxt
+    phi /= float(samples)
+    return phi
+
+
+def load_rf_feature_shap_from_checkpoints(
+    checkpoint_dir: str | Path,
+    windows: pd.DataFrame,
+    *,
+    region_to_fold: dict[str, int] | None = None,
+    y_r: pd.Series | None = None,
+    n_splits: int = 5,
+    n_samples: int = 16,
+    seed: int = 0,
+) -> pd.DataFrame:
+    """Compute out-of-fold per-window feature SHAP vectors from saved RF fold checkpoints."""
+    import re
+    from pathlib import Path
+
+    from benchmark.models.forest import RandomForestModel
+    from benchmark.motifs.prototype_learning import _load_torch_payload, _resolve_protomil_folds
+
+    ckpt_root = Path(checkpoint_dir)
+    if not ckpt_root.is_dir():
+        raise FileNotFoundError(f"RF checkpoint directory not found: {ckpt_root}")
+    fold_re = re.compile(r"^fold(\d+)\.pt$")
+    payloads: dict[int, dict] = {}
+    for path in sorted(ckpt_root.glob("fold*.pt")):
+        hit = fold_re.match(path.name)
+        if hit is None:
+            continue
+        payload = _load_torch_payload(path)
+        if payload.get("kind") != "rf":
+            raise ValueError(f"Expected kind='rf' in {path}, got {payload.get('kind')!r}")
+        payloads[int(hit.group(1))] = payload
+    if not payloads:
+        raise FileNotFoundError(f"No RF fold*.pt checkpoints found in {ckpt_root}")
+
+    all_features: list[str] = []
+    seen: set[str] = set()
+    models: dict[int, RandomForestModel] = {}
+    for fold_idx, payload in sorted(payloads.items()):
+        model = RandomForestModel.from_payload(payload)
+        models[fold_idx] = model
+        for col in model._keep:
+            if col not in seen:
+                seen.add(col)
+                all_features.append(str(col))
+
+    out_meta = pd.DataFrame(index=windows.index)
+    if "unit_id" in windows.columns:
+        out_meta["unit_id"] = windows["unit_id"].astype(str)
+    elif {"region_id", "window_id"} <= set(windows.columns):
+        out_meta["region_id"] = windows["region_id"].astype(str)
+        out_meta["window_id"] = windows["window_id"].astype(int)
+        out_meta["unit_id"] = out_meta["region_id"] + "::" + out_meta["window_id"].astype(str)
+
+    if len(windows) == 0:
+        for col in all_features:
+            out_meta[f"shap_{col}"] = np.zeros(0, dtype=np.float64)
+        return out_meta
+
+    fold_assignments = _resolve_protomil_folds(
+        windows,
+        payloads,
+        region_to_fold=region_to_fold,
+        y_r=y_r,
+        n_splits=n_splits,
+        seed=seed,
+    )
+    mat = np.full((len(windows), len(all_features)), np.nan, dtype=np.float64)
+    col_pos = {name: idx for idx, name in enumerate(all_features)}
+    for fold_idx, model in sorted(models.items()):
+        positions = np.flatnonzero(fold_assignments == float(fold_idx))
+        if positions.size == 0:
+            continue
+        sub = windows.iloc[positions]
+        train_positions = np.flatnonzero(
+            np.isfinite(fold_assignments) & (fold_assignments != float(fold_idx))
+        )
+        bg = windows.iloc[train_positions] if train_positions.size else sub
+        vals = feature_shap_vectors(
+            model,
+            sub,
+            background=bg,
+            n_samples=n_samples,
+            seed=int(seed) + int(fold_idx),
+        )
+        for local_j, col_name in enumerate(model._keep):
+            mat[positions, col_pos[str(col_name)]] = vals[:, local_j]
+
+    for j, col in enumerate(all_features):
+        out_meta[f"shap_{col}"] = mat[:, j]
+    return out_meta.reset_index(drop=True)

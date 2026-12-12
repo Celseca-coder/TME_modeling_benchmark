@@ -86,7 +86,11 @@ def evaluate_protomil_localisation(
         model = ProtoMILModel(
             seed=seed + k, epochs=epochs, patience=patience,
         ).fit(tr, ytr.astype(int))
-        save_fold(checkpoint_dir, k, protomil_payload(model))
+        save_fold(
+            checkpoint_dir,
+            k,
+            protomil_payload(model, feature_cols=feat_cols, val_regions=[str(r) for r in va_regs]),
+        )
         va = table[table["region_id"].isin(set(map(str, va_regs)))].copy()
         held = np.full(len(va), np.nan)
         held_loo = np.full(len(va), np.nan)

@@ -57,9 +57,14 @@ def mil_payload(kind: str, model) -> dict:
     }
 
 
-def protomil_payload(model) -> dict:
+def protomil_payload(
+    model,
+    *,
+    feature_cols: list[str] | tuple[str, ...] | None = None,
+    val_regions: list[str] | tuple[str, ...] | None = None,
+) -> dict:
     """Weights, prototypes, and the train-set scaler for one ProtoMIL fold."""
-    return {
+    payload = {
         "kind": "protomil",
         "state_dict": {key: value.detach().cpu() for key, value in model._net.state_dict().items()},
         "median": np.asarray(model._median),
@@ -75,6 +80,11 @@ def protomil_payload(model) -> dict:
         "loss": "ce_clst_sep",
         "score": "contribution+loo",
     }
+    if feature_cols is not None:
+        payload["feature_cols"] = [str(col) for col in feature_cols]
+    if val_regions is not None:
+        payload["val_regions"] = [str(rid) for rid in val_regions]
+    return payload
 
 
 def mlp_payload(model) -> dict:
@@ -98,9 +108,13 @@ def mlp_payload(model) -> dict:
     }
 
 
-def rf_payload(model) -> dict:
+def rf_payload(
+    model,
+    *,
+    val_regions: list[str] | tuple[str, ...] | None = None,
+) -> dict:
     """The fitted forest and the tabular preprocessor. Stored with torch.save."""
-    return {
+    payload = {
         "kind": "rf",
         "classifier": model._clf,
         "median": model._median,
@@ -114,6 +128,9 @@ def rf_payload(model) -> dict:
         "class_weight": model.class_weight,
         "target": "Y_r",
     }
+    if val_regions is not None:
+        payload["val_regions"] = [str(rid) for rid in val_regions]
+    return payload
 
 
 def rf_target_matches(directory: str | Path | None, target: str = "Y_r") -> bool:
@@ -251,3 +268,43 @@ def gradcam_tag_matches(directory: str | Path | None) -> bool:
         and payload.get("kind") == "window_cnn"
         and payload.get("score") == "gradcam+loo"
     )
+
+
+def eva_probe_payload(
+    probes_by_layer: dict[int, object],
+    *,
+    model_name: str,
+    pool: str,
+    color_mode: str,
+) -> dict:
+    """Linear probe weights ``(w_k, b_k)`` per probed EVA layer for one fold.
+
+    # TODO: return dict with:
+    #       kind="eva_probe", score="probe",
+    #       model_name=str(model_name), pool=str(pool), color_mode=str(color_mode),
+    #       probed_layers=sorted(int(k) for k in probes_by_layer),
+    #       probes={int(k): probe.to_payload(int(k)) for k, probe in probes_by_layer.items()}.
+    # TODO: EVA backbone weights are frozen and NOT saved inside fold checkpoints.
+    """
+    raise NotImplementedError("TODO: implement eva_probe_payload")
+
+
+def eva_probe_tag_matches(
+    directory: str | Path | None,
+    *,
+    model_name: str | None = None,
+    probed_layers: tuple[int, ...] | list[int] | None = None,
+    pool: str | None = None,
+    color_mode: str | None = None,
+) -> bool:
+    """True when ``fold*.pt`` matches this EVA + Embedding Probe configuration.
+
+    # TODO: load the first ``fold*.pt`` under ``directory`` and verify:
+    #       payload.get("kind") == "eva_probe" and payload.get("score") == "probe".
+    # TODO: if ``model_name`` / ``pool`` / ``color_mode`` / ``probed_layers`` are given,
+    #       also require them to match (or probed_layers to be a subset of saved layers)
+    #       so changing EVA backbone / pooling / layers triggers refitting.
+    # TODO: return False on missing directory, missing file, or corrupted/foreign checkpoint.
+    """
+    raise NotImplementedError("TODO: implement eva_probe_tag_matches")
+

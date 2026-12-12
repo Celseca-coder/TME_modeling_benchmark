@@ -6,22 +6,29 @@ dataset. Motifs are not pooled across cohorts.
 
 Status
 ------
-* Sample pool: mixed high-activation and stratified draw, once the caller
-  supplies method-native units and activation scores.
+* Sample pool: mixed high-activation and stratified draw, with optional
+  shared constituent-cell support mapping and unit-size reporting.
+  # 构造连续得分矩阵的方式
+* Prototype / community score loaders: out-of-fold ProtoMIL similarities
+  :math:`h_{i,k}`, Space-GM / CytoCommunity soft community scores, and
+  per-window SHAP cluster responsibilities.
 * Real motif scores: the existing continuous ``score_used``. Not recomputed.
 * Overlap matrix, best-in-K, region-block permutation, Spearman, heatmap.
-* TODO: load :math:`h_{i,k}` from ProtoMIL checkpoints, Space-GM / CytoCommunity
-  community scores, and SHAP cluster responsibilities.
-* TODO: map every method's native unit onto constituent cells. Prototype
-  crossing is computed but not interpreted until that size comparison exists.
+* Crossing interpretation remains pending until size-aware cross-method
+  comparison on shared cell support is finalized.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
+import re
 
 import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
+from sklearn.cluster import KMeans
+from sklearn.mixture import GaussianMixture
 
 from benchmark.motifs.source_select import TASK_TYPE, selected_motifs_for
 
@@ -51,6 +58,20 @@ class UnitDefinition:
 
 
 @dataclass(frozen=True)
+class UnitCellSupport:
+    """Constituent-cell mapping and unit-size summary for one method's units."""
+
+    unit_ids: np.ndarray
+    cells_by_unit: dict[object, tuple[str, ...]]
+    unit_sizes: np.ndarray
+    unique_cells: tuple[str, ...]
+    mean_unit_size: float
+    median_unit_size: float
+    min_unit_size: int
+    max_unit_size: int
+
+
+@dataclass(frozen=True)
 class SamplePool:
     """Units kept for one method. ``origin`` is ``high_activation`` or ``stratified``."""
 
@@ -59,6 +80,8 @@ class SamplePool:
     definition: UnitDefinition
     n_high_activation_raw: int
     n_eligible: int
+    # 细胞映射表(membership)
+    cell_support: UnitCellSupport | None = None
 
 
 @dataclass(frozen=True)
@@ -261,32 +284,32 @@ def benjamini_hochberg(p_values) -> np.ndarray:
     out[np.flatnonzero(ok)] = placed
     return out
 
-
+# 整个region打分
 def exchange_region_blocks(scores, region_ids, rng: np.random.Generator) -> np.ndarray:
-    """Move each region's prototype-score block onto another region's rows.
+    """Permute region score blocks without replacement across regions.
 
-    Motif scores stay on their own windows. Windows from the same region are
-    not shuffled one by one. Regions of equal size exchange the block in its
-    existing row order. A shorter source region is sampled with replacement
-    so the destination still has one score per window.
+    Motif scores stay on their own units. Units from the same region stay
+    together in their existing row order as one block. Blocks are shuffled into
+    a random region order, concatenated without replacement, and mapped back
+    into the destination region slots:
 
-    TODO: replace the with-replacement branch once every method is mapped onto
-    the same cell support and region lengths can be compared directly.
+    * When all regions have equal size, this is an exact one-to-one block
+      exchange between regions.
+    * When region sizes differ, every row still appears exactly once (no
+      with-replacement duplication), preserving each column's marginal
+      distribution and exact top-fraction threshold while keeping within-region
+      contiguity intact.
     """
     values = np.asarray(scores, dtype=float)
     regions = pd.unique(np.asarray(region_ids))
     groups = [np.flatnonzero(np.asarray(region_ids) == region) for region in regions]
     if not groups:
         return values.copy()
+    dest_order = np.concatenate(groups)
+    perm = rng.permutation(len(groups))
+    src_order = np.concatenate([groups[int(i)] for i in perm])
     out = np.empty_like(values)
-    for dest_i, src_i in enumerate(rng.permutation(len(groups))):
-        dest = groups[dest_i]
-        src = groups[int(src_i)]
-        if len(src) == len(dest):
-            out[dest] = values[src]
-            continue
-        take = rng.choice(src, size=len(dest), replace=len(src) < len(dest))
-        out[dest] = values[take]
+    out[dest_order] = values[src_order]
     return out
 
 
@@ -567,6 +590,7 @@ def construct_sample_pool(
     high_activation_cap: int = HIGH_ACTIVATION_CAP,
     seed: int = DEFAULT_SEED,
     n_density_bins: int = N_DENSITY_BINS,
+    membership=None,
 ) -> SamplePool:
     """Build one method's pool: high activation first, stratified random after.
 
@@ -574,8 +598,9 @@ def construct_sample_pool(
     or community). If fewer than ``target_size`` eligible units exist, the pool
     is all of them. The seed and the unit definition are stored on the pool.
 
-    TODO: call ``map_units_to_cells`` before comparing pools whose native units
-    differ in spatial extent.
+    When ``membership`` is supplied, ``map_units_to_cells`` is called on the
+    kept pool units and attached as ``pool.cell_support`` so unit sizes are
+    recorded on the shared constituent-cell support.
     """
     ids = np.asarray(unit_ids)
     ok = np.asarray(eligible, dtype=bool)
@@ -611,6 +636,7 @@ def construct_sample_pool(
         ["high_activation"] * int(high.shape[0]) + ["stratified"] * int(extra.shape[0]),
         dtype=object,
     )
+    cell_support = map_units_to_cells(kept, membership) if membership is not None else None
     return SamplePool(
         unit_ids=kept,
         origin=origin,
@@ -623,6 +649,7 @@ def construct_sample_pool(
         ),
         n_high_activation_raw=int(n_raw),
         n_eligible=int(ok.sum()),
+        cell_support=cell_support,
     )
 
 
@@ -661,57 +688,726 @@ def motif_scores_from_table(table: pd.DataFrame, motif_ids, unit_ids, score_colu
     return out
 
 
-def map_units_to_cells(unit_ids, membership):
-    """TODO: map each native unit onto its constituent cells and report unit size.
+_META_COLUMNS = frozenset({
+    "unit_id",
+    "region_id",
+    "window_id",
+    "patient_id",
+    "row_id",
+    "motif_id",
+    "fold",
+    "cx_um",
+    "cy_um",
+    "n_cells",
+    "y_w",
+    "Y_r",
+    "score_used",
+    "predicted_window_label",
+    "dataset",
+    "cell_id",
+})
+_FOLD_FILE_RE = re.compile(r"^fold(\d+)\.pt$")
+_SOFT_PROB_RE = re.compile(r"^(q|prop)_(\d+)$")
 
-    Prototype crossing stays pending until this comparison is on a shared
-    spatial support. ``membership`` is expected to list the cells of each unit.
+
+def _unit_key(value):
+    return value.item() if isinstance(value, np.generic) else value
+
+
+def _frame_unit_ids(frame: pd.DataFrame) -> pd.Series:
+    if "unit_id" in frame.columns:
+        return frame["unit_id"].astype(str)
+    if {"region_id", "window_id"} <= set(frame.columns):
+        return frame["region_id"].astype(str) + "::" + frame["window_id"].astype(str)
+    raise ValueError("DataFrame needs unit_id or both region_id and window_id")
+
+
+def _align_frame_to_units(frame: pd.DataFrame, columns: list[str], unit_ids) -> np.ndarray:
+    units = np.asarray(unit_ids).astype(str)
+    indexed = frame.copy()
+    indexed["_unit_id"] = _frame_unit_ids(indexed)
+    indexed = indexed.drop_duplicates("_unit_id").set_index("_unit_id")
+    aligned = indexed.reindex(units)[columns]
+    return aligned.apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
+
+
+def _soft_probability_columns(frame: pd.DataFrame) -> list[str]:
+    matched: list[tuple[str, int, str]] = []
+    for col in frame.columns:
+        hit = _SOFT_PROB_RE.match(str(col))
+        if hit is not None:
+            matched.append((hit.group(1), int(hit.group(2)), str(col)))
+    if not matched:
+        return []
+    prefixes = {prefix for prefix, _, _ in matched}
+    chosen_prefix = "q" if "q" in prefixes else "prop"
+    cols = [(idx, name) for prefix, idx, name in matched if prefix == chosen_prefix]
+    cols.sort(key=lambda item: item[0])
+    return [name for _, name in cols]
+
+
+def _numeric_feature_columns(frame: pd.DataFrame) -> list[str]:
+    cols = [
+        str(col)
+        for col in frame.columns
+        if str(col) not in _META_COLUMNS and pd.api.types.is_numeric_dtype(frame[col])
+    ]
+    if not cols:
+        raise ValueError("DataFrame has no numeric feature/attribution columns")
+    return cols
+
+
+def map_units_to_cells(unit_ids, membership) -> UnitCellSupport:
+    """Map each native unit onto its constituent cells and report unit size.
+
+    ``membership`` can be either:
+
+    * a ``Mapping`` from unit id (native type or ``str``) to an iterable of
+      constituent cell ids, or
+    * a ``pd.DataFrame`` with ``cell_id`` and either ``unit_id`` or
+      ``(region_id, window_id)`` (joined as ``region_id::window_id``).
+
+    Duplicate cell ids within a unit are removed while preserving order. Units
+    missing from ``membership`` receive an empty cell tuple (size 0).
     """
-    raise NotImplementedError(
-        "TODO: map method-native units onto constituent cells and report unit "
-        "size before interpreting prototype crossing. "
-        f"Received {len(np.asarray(unit_ids))} units; membership type is {type(membership).__name__}."
+    ids = np.asarray(unit_ids)
+    if isinstance(membership, pd.DataFrame):
+        if "cell_id" not in membership.columns:
+            raise ValueError("membership DataFrame must contain a 'cell_id' column")
+        unit_series = _frame_unit_ids(membership)
+        lookup: dict[object, list[str]] = {}
+        for uid, cid in zip(unit_series.tolist(), membership["cell_id"].astype(str).tolist()):
+            lookup.setdefault(uid, []).append(cid)
+    elif isinstance(membership, Mapping):
+        lookup = membership
+    else:
+        raise TypeError(
+            "membership must be a Mapping or DataFrame, "
+            f"got {type(membership).__name__}"
+        )
+
+    cells_by_unit: dict[object, tuple[str, ...]] = {}
+    sizes = np.zeros(ids.shape[0], dtype=int)
+    seen_global: dict[str, None] = {}
+    for i, raw_id in enumerate(ids):
+        key = _unit_key(raw_id)
+        # lookup:统一格式后的查询词典
+        if key in lookup:
+            raw_cells = lookup[key]
+        elif str(key) in lookup:
+            raw_cells = lookup[str(key)]
+        else:
+            raw_cells = ()
+        if isinstance(raw_cells, (str, bytes)):
+            raw_cells = (raw_cells,)
+        deduped = tuple(dict.fromkeys(str(cell) for cell in raw_cells))
+        cells_by_unit[key] = deduped
+        sizes[i] = len(deduped)
+        for cell in deduped:
+            seen_global.setdefault(cell, None)
+
+    if sizes.size == 0:
+        mean_size = float("nan")
+        median_size = float("nan")
+        min_size = 0
+        max_size = 0
+    else:
+        mean_size = float(np.mean(sizes))
+        median_size = float(np.median(sizes))
+        min_size = int(np.min(sizes))
+        max_size = int(np.max(sizes))
+
+    return UnitCellSupport(
+        unit_ids=ids,
+        cells_by_unit=cells_by_unit,
+        unit_sizes=sizes,
+        unique_cells=tuple(seen_global.keys()),
+        mean_unit_size=mean_size,
+        median_unit_size=median_size,
+        min_unit_size=min_size,
+        max_unit_size=max_size,
     )
 
 
-def load_protomil_similarities(checkpoint_dir, windows):
-    """TODO: out-of-fold positive-class similarities :math:`h_{i,k}`.
+def window_cell_membership(region_id: str, region) -> dict[str, tuple[str, ...]]:
+    """Build ``region_id::window_id -> tuple[region_id::cell_id, ...]`` on the 100 µm grid."""
+    from benchmark.features.window_grid import iter_windows
 
-    Fold :math:`f` scores windows it did not train on. The score is
+    rid = str(region_id)
+    cell_ids = np.asarray(
+        [f"{rid}::{cid}" for cid in region.coordinates.index.astype(str)],
+        dtype=object,
+    )
+    out: dict[str, tuple[str, ...]] = {}
+    for window in iter_windows(region):
+        mask = np.asarray(window.inside, dtype=bool)
+        out[f"{rid}::{int(window.window_id)}"] = tuple(cell_ids[mask].tolist())
+    return out
+
+
+def project_unit_scores_to_cells(
+    unit_ids,
+    scores,
+    support: UnitCellSupport,
+    cell_ids: Sequence[str] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project unit-level scores onto shared constituent cells by mean over covering units.
+
+    Supports 1D ``(N_units,)`` or 2D ``(N_units, K)`` score arrays and returns
+    ``(cell_ids_array, projected_scores)`` with matching trailing dimensions.
+    Cells covered by no finite unit score receive ``NaN``.
+    """
+    units = np.asarray(unit_ids)
+    values = np.asarray(scores, dtype=np.float64)
+    if values.shape[0] != units.shape[0]:
+        raise ValueError("scores must match unit_ids length")
+    was_1d = values.ndim == 1
+    grid = values[:, None] if was_1d else values
+    if grid.ndim != 2:
+        raise ValueError("scores must be 1D or 2D")
+
+    target_cells = support.unique_cells if cell_ids is None else tuple(str(c) for c in cell_ids)
+    cell_index = {cid: idx for idx, cid in enumerate(target_cells)}
+    n_cells = len(target_cells)
+    n_cols = grid.shape[1]
+    sums = np.zeros((n_cells, n_cols), dtype=np.float64)
+    counts = np.zeros((n_cells, n_cols), dtype=np.int64)
+
+    for row_idx, raw_id in enumerate(units):
+        key = _unit_key(raw_id)
+        members = support.cells_by_unit.get(key)
+        if members is None:
+            members = support.cells_by_unit.get(str(key), ())
+        if not members:
+            continue
+        row = grid[row_idx]
+        finite = np.isfinite(row)
+        if not finite.any():
+            continue
+        for cid in members:
+            pos = cell_index.get(cid)
+            if pos is None:
+                continue
+            sums[pos, finite] += row[finite]
+            counts[pos, finite] += 1
+
+    projected = np.full((n_cells, n_cols), np.nan, dtype=np.float64)
+    valid = counts > 0
+    projected[valid] = sums[valid] / counts[valid]
+    cell_array = np.asarray(target_cells, dtype=object)
+    return cell_array, projected[:, 0] if was_1d else projected
+
+
+def _load_torch_payload(path: Path) -> dict:
+    import torch
+
+    try:
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+    except TypeError:
+        payload = torch.load(path, map_location="cpu")
+    if not isinstance(payload, dict):
+        raise ValueError(f"Expected dict checkpoint payload in {path}")
+    return payload
+
+
+def _resolve_protomil_folds(
+    windows: pd.DataFrame,
+    payloads: Mapping[int, dict],
+    region_to_fold: Mapping[str, int] | None,
+    y_r: pd.Series | None,
+    n_splits: int,
+    seed: int,
+) -> np.ndarray:
+    """Resolve strictly out-of-fold checkpoint index for each window row."""
+    if "fold" in windows.columns:
+        return pd.to_numeric(windows["fold"], errors="coerce").to_numpy(dtype=np.float64)
+
+    if "region_id" not in windows.columns:
+        raise ValueError(
+            "windows needs a 'fold' column or 'region_id' to assign out-of-fold checkpoints"
+        )
+    regions = windows["region_id"].astype(str)
+
+    if region_to_fold is not None:
+        mapping = {str(k): int(v) for k, v in region_to_fold.items()}
+        return regions.map(mapping).to_numpy(dtype=np.float64)
+
+    ckpt_map: dict[str, int] = {}
+    for fold_idx, payload in payloads.items():
+        for rid in payload.get("val_regions", ()):
+            ckpt_map[str(rid)] = int(fold_idx)
+    if ckpt_map:
+        return regions.map(ckpt_map).to_numpy(dtype=np.float64)
+
+    if y_r is None and "Y_r" in windows.columns:
+        y_series = pd.to_numeric(
+            windows.drop_duplicates("region_id").set_index(windows.drop_duplicates("region_id")["region_id"].astype(str))["Y_r"],
+            errors="coerce",
+        )
+    else:
+        y_series = y_r
+
+    if y_series is not None and "patient_id" in windows.columns:
+        from benchmark.validation.splits import safe_patient_kfold
+
+        y_indexed = pd.Series(y_series).copy()
+        y_indexed.index = y_indexed.index.astype(str)
+        meta = (
+            windows[["region_id", "patient_id"]]
+            .dropna(subset=["patient_id"])
+            .drop_duplicates("region_id")
+            .copy()
+        )
+        meta["region_id"] = meta["region_id"].astype(str)
+        y_aligned = pd.to_numeric(y_indexed.reindex(meta["region_id"]), errors="coerce")
+        meta = meta.loc[y_aligned.isin([0.0, 1.0]).to_numpy()].copy()
+        meta["Y_r"] = y_aligned.loc[meta["region_id"]].to_numpy(dtype=float)
+        folds = safe_patient_kfold(meta, int(n_splits), "patient_id", stratify_col="Y_r", seed=int(seed))
+        rebuilt: dict[str, int] = {}
+        for fold_idx, (_tr_regs, va_regs) in enumerate(folds):
+            for rid in va_regs:
+                rebuilt[str(rid)] = int(fold_idx)
+        return regions.map(rebuilt).to_numpy(dtype=np.float64)
+
+    raise ValueError(
+        "Cannot assign out-of-fold ProtoMIL checkpoints: supply a 'fold' column, "
+        "region_to_fold, checkpoint 'val_regions', or y_r with 'patient_id'."
+    )
+
+
+def load_protomil_similarities(
+    checkpoint_dir: str | Path,
+    windows: pd.DataFrame,
+    *,
+    feature_cols: Sequence[str] | None = None,
+    families: tuple[str, ...] | None = None,
+    region_to_fold: Mapping[str, int] | None = None,
+    y_r: pd.Series | None = None,
+    n_splits: int = 5,
+    seed: int = DEFAULT_SEED,
+    positive_only: bool = True,
+) -> np.ndarray:
+    """Out-of-fold positive-class similarities :math:`h_{i,k}` from ProtoMIL fold checkpoints.
+
+    Fold :math:`f` scores only windows it did not train on. The score is
     :math:`h_{i,k} = \\max_z g(z, p_k)` for :math:`k` in the positive block
-    :math:`P^1` (``N_PROTOTYPES`` of them). It is not the shared attention
-    weight :math:`a_i`, and it is not the scalar logit-gap score :math:`s_i`.
+    :math:`P^1` (``N_PROTOTYPES`` columns when ``positive_only=True``). It is
+    not the shared attention weight :math:`a_i`, and it is not the scalar
+    logit-gap score :math:`s_i`.
     """
-    raise NotImplementedError(
-        "TODO: read positive-class h_i,k from ProtoMIL fold checkpoints "
-        f"in {checkpoint_dir}. Do not threshold attention or the scalar window score. "
-        f"windows has {len(windows)} rows."
+    from benchmark.models.protomil import ProtoMILModel
+    from benchmark.motifs.window_extractor_eval import feature_columns
+
+    ckpt_root = Path(checkpoint_dir)
+    if not ckpt_root.is_dir():
+        raise FileNotFoundError(f"ProtoMIL checkpoint directory not found: {ckpt_root}")
+
+    payloads: dict[int, dict] = {}
+    for path in sorted(ckpt_root.glob("fold*.pt")):
+        match = _FOLD_FILE_RE.match(path.name)
+        if match is None:
+            continue
+        payload = _load_torch_payload(path)
+        if payload.get("kind") != "protomil":
+            raise ValueError(f"Expected kind='protomil' in {path}, got {payload.get('kind')!r}")
+        payloads[int(match.group(1))] = payload
+    if not payloads:
+        raise FileNotFoundError(f"No ProtoMIL fold*.pt checkpoints found in {ckpt_root}")
+
+    models = {fold_idx: ProtoMILModel.from_payload(payload) for fold_idx, payload in payloads.items()}
+    sample_model = next(iter(models.values()))
+    width = sample_model._net.n_proto if positive_only else 2 * sample_model._net.n_proto
+    if len(windows) == 0:
+        return np.zeros((0, width), dtype=np.float64)
+
+    if feature_cols is not None:
+        cols = [str(c) for c in feature_cols]
+    else:
+        sample_payload = next(iter(payloads.values()))
+        saved_cols = sample_payload.get("feature_cols") or sample_payload.get("columns")
+        if saved_cols is not None:
+            cols = [str(c) for c in saved_cols]
+        else:
+            cleaned = windows.drop(columns=[c for c in ("fold", "Y_r", "unit_id") if c in windows.columns])
+            cols = feature_columns(cleaned, families=families)
+
+    fold_assignments = _resolve_protomil_folds(
+        windows,
+        payloads,
+        region_to_fold=region_to_fold,
+        y_r=y_r,
+        n_splits=n_splits,
+        seed=seed,
     )
+    out = np.full((len(windows), width), np.nan, dtype=np.float64)
+    has_region = "region_id" in windows.columns
+    has_window = "window_id" in windows.columns
+
+    for fold_idx, model in sorted(models.items()):
+        positions = np.flatnonzero(fold_assignments == float(fold_idx))
+        if positions.size == 0:
+            continue
+        if len(cols) != model._input_dim:
+            raise ValueError(
+                f"Fold {fold_idx} ProtoMIL expects {model._input_dim} features, got {len(cols)}"
+            )
+        if has_region:
+            sub = windows.iloc[positions]
+            for _, group_pos in sub.groupby(sub["region_id"].astype(str), sort=False).indices.items():
+                orig_pos = positions[group_pos]
+                if has_window:
+                    order = np.argsort(
+                        pd.to_numeric(windows.iloc[orig_pos]["window_id"], errors="coerce").to_numpy(),
+                        kind="mergesort",
+                    )
+                    orig_pos = orig_pos[order]
+                bag = windows.iloc[orig_pos][cols].to_numpy(dtype=np.float32)
+                out[orig_pos] = model.prototype_similarities(bag, positive_only=positive_only)
+        else:
+            bag = windows.iloc[positions][cols].to_numpy(dtype=np.float32)
+            out[positions] = model.prototype_similarities(bag, positive_only=positive_only)
+    return out
 
 
-def load_space_gm_community_scores(embeddings):
-    """TODO: soft community scores on the same top-20% rule.
+def _standardize_matrix(values: np.ndarray, fit_rows: np.ndarray, standardize: bool) -> np.ndarray:
+    if not standardize:
+        return values.astype(np.float64, copy=False)
+    ref = values[fit_rows]
+    mean = ref.mean(axis=0)
+    std = ref.std(axis=0)
+    std = np.where(std < 1e-8, 1.0, std)
+    return (values - mean[None, :]) / std[None, :]
 
-    K-means or Leiden on high-attribution GNN embeddings is a hard partition.
-    Those sets do not have size ``0.2 N_s``, so they do not enter this heatmap.
-    Use a soft assignment when it exists. CytoCommunity soft probabilities are
-    the same kind of score; that supervised run is still out of fold.
+
+def _distance_to_soft_scores(
+    scaled: np.ndarray,
+    centroids: np.ndarray,
+    temperature: float | None = None,
+) -> np.ndarray:
+    """Convert Euclidean distances to centroids into smooth row-normalized soft scores."""
+    diff = scaled[:, None, :] - centroids[None, :, :]
+    sq_dist = np.sum(diff * diff, axis=-1)
+    if temperature is None:
+        positive = sq_dist[sq_dist > 0]
+        tau = float(np.median(positive)) if positive.size else 1.0
+    else:
+        tau = float(temperature)
+    if tau <= 0:
+        raise ValueError("temperature must be positive")
+    logits = -sq_dist / tau
+    logits = logits - np.max(logits, axis=1, keepdims=True)
+    weights = np.exp(logits)
+    denom = np.sum(weights, axis=1, keepdims=True)
+    return weights / np.where(denom > 0, denom, 1.0)
+
+# 寻找簇中心(用于Space-GM的embedding)
+def _soft_kmeans_scores(
+    values: np.ndarray,
+    n_clusters: int,
+    fit_rows: np.ndarray,
+    *,
+    seed: int,
+    standardize: bool = True,
+    temperature: float | None = None,
+) -> np.ndarray:
+    finite = np.isfinite(values).all(axis=1)
+    fit_mask = finite & fit_rows
+    n_rows = values.shape[0]
+    k_target = int(n_clusters)
+    if k_target < 1:
+        raise ValueError("n_clusters must be positive")
+    if n_rows == 0:
+        return np.zeros((0, k_target), dtype=np.float64)
+    if not fit_mask.any():
+        return np.full((n_rows, k_target), np.nan, dtype=np.float64)
+
+    scaled = np.full_like(values, np.nan, dtype=np.float64)
+    scaled[finite] = _standardize_matrix(values[finite], fit_mask[finite], standardize)
+    fit_x = scaled[fit_mask]
+    unique_fit = np.unique(fit_x, axis=0)
+    k_eff = min(k_target, int(unique_fit.shape[0]))
+    out = np.full((n_rows, k_eff), np.nan, dtype=np.float64)
+    if k_eff == 1:
+        out[finite, 0] = 1.0
+        return out
+    km = KMeans(n_clusters=k_eff, random_state=int(seed), n_init=10)
+    km.fit(fit_x)
+    out[finite] = _distance_to_soft_scores(scaled[finite], km.cluster_centers_, temperature=temperature)
+    return out
+
+# 拟合对角线协方差的高斯混合模型(用于SHAP的特征重要性)
+def _soft_gmm_scores(
+    values: np.ndarray,
+    n_clusters: int,
+    fit_rows: np.ndarray,
+    *,
+    seed: int,
+    standardize: bool = True,
+) -> np.ndarray:
+    finite = np.isfinite(values).all(axis=1)
+    fit_mask = finite & fit_rows
+    n_rows = values.shape[0]
+    k_target = int(n_clusters)
+    if k_target < 1:
+        raise ValueError("n_clusters must be positive")
+    if n_rows == 0:
+        return np.zeros((0, k_target), dtype=np.float64)
+    if not fit_mask.any():
+        return np.full((n_rows, k_target), np.nan, dtype=np.float64)
+
+    scaled = np.full_like(values, np.nan, dtype=np.float64)
+    scaled[finite] = _standardize_matrix(values[finite], fit_mask[finite], standardize)
+    fit_x = scaled[fit_mask]
+    unique_fit = np.unique(fit_x, axis=0)
+    k_eff = min(k_target, int(unique_fit.shape[0]))
+    out = np.full((n_rows, k_eff), np.nan, dtype=np.float64)
+    if k_eff == 1:
+        out[finite, 0] = 1.0
+        return out
+    gmm = GaussianMixture(
+        n_components=k_eff,
+        covariance_type="diag",
+        random_state=int(seed),
+        reg_covar=1e-5,
+        n_init=3,
+    )
+    gmm.fit(fit_x)
+    out[finite] = gmm.predict_proba(scaled[finite])
+    return out
+
+# 在Space-GM的embedding上找出K个社区，并输出每个单元对社区的软归属分数c_{i,k},从而使之和ProtoMIL的h{i,k}走同一套Jaccard (因为space-gm不涉及community)
+def _soft_leiden_scores(
+    values: np.ndarray,
+    fit_rows: np.ndarray,
+    *,
+    seed: int,
+    standardize: bool = True,
+    knn: int = 15,
+    resolution: float = 1.0,
+    temperature: float | None = None,
+) -> np.ndarray:
+    try:
+        import igraph as ig
+        import leidenalg
+    except ImportError as exc:
+        raise ImportError(
+            "mode='leiden' requires 'igraph' and 'leidenalg'; "
+            "install them or use mode='kmeans' / mode='gmm'."
+        ) from exc
+
+    from sklearn.neighbors import NearestNeighbors
+
+    finite = np.isfinite(values).all(axis=1)
+    fit_mask = finite & fit_rows
+    n_rows = values.shape[0]
+    if n_rows == 0:
+        return np.zeros((0, 0), dtype=np.float64)
+    if not fit_mask.any():
+        return np.full((n_rows, 1), np.nan, dtype=np.float64)
+
+    scaled = np.full_like(values, np.nan, dtype=np.float64)
+    scaled[finite] = _standardize_matrix(values[finite], fit_mask[finite], standardize)
+    fit_x = scaled[fit_mask]
+    # 拟合子集有多少个点
+    n_fit = int(fit_x.shape[0])
+    if n_fit < 2:
+        out = np.full((n_rows, 1), np.nan, dtype=np.float64)
+        out[finite, 0] = 1.0
+        return out
+
+    n_neighbors = min(max(int(knn), 1) + 1, n_fit)
+    nbrs = NearestNeighbors(n_neighbors=n_neighbors).fit(fit_x)
+    distances, indices = nbrs.kneighbors(fit_x)
+    sigma = float(np.median(distances[:, 1:])) if distances.shape[1] > 1 else 1.0
+    sigma = max(sigma, 1e-6)
+    edge_weights: dict[tuple[int, int], float] = {}
+    for src in range(n_fit):
+        for dst_idx, dist in zip(indices[src, 1:], distances[src, 1:]):
+            a, b = (src, int(dst_idx)) if src < int(dst_idx) else (int(dst_idx), src)
+            if a == b:
+                continue
+            weight = float(np.exp(-(float(dist) ** 2) / (2.0 * sigma * sigma)))
+            edge_weights[(a, b)] = max(edge_weights.get((a, b), 0.0), weight)
+
+    graph = ig.Graph(n=n_fit, edges=list(edge_weights.keys()), directed=False)
+    partition = leidenalg.find_partition(
+        graph,
+        leidenalg.RBConfigurationVertexPartition,
+        weights=list(edge_weights.values()),
+        resolution_parameter=float(resolution),
+        seed=int(seed),
+    )
+    labels = np.asarray(partition.membership, dtype=int)
+    communities = np.unique(labels)
+    centroids = np.vstack([fit_x[labels == c].mean(axis=0) for c in communities])
+    out = np.full((n_rows, len(communities)), np.nan, dtype=np.float64)
+    out[finite] = _distance_to_soft_scores(scaled[finite], centroids, temperature=temperature)
+    return out
+
+
+def load_space_gm_community_scores(
+    embeddings,
+    *,
+    n_communities: int = N_PROTOTYPES,
+    mode: str = "auto",
+    attribution_scores=None,
+    fit_mask=None,
+    high_attribution_fraction: float = TOP_FRACTION,
+    unit_ids=None,
+    standardize: bool = True,
+    seed: int = DEFAULT_SEED,
+    temperature: float | None = None,
+    knn: int = 15,
+    resolution: float = 1.0,
+) -> np.ndarray:
+    """Soft community scores :math:`c_{i,k}` for Space-GM or CytoCommunity.
+
+    * ``mode="probabilities"`` (or ``"cytocommunity"``, or ``"auto"`` on a
+      DataFrame containing ``q_*`` / ``prop_*`` columns): directly extracts and
+      validates non-negative soft community assignment probabilities.
+    * ``mode="kmeans"`` (default for 2D GNN embeddings), ``"gmm"``, or
+      ``"leiden"``: fits communities on high-attribution embeddings (selected
+      via ``fit_mask`` or top ``high_attribution_fraction`` of
+      ``attribution_scores``; all finite rows if neither is given) and returns
+      continuous soft assignment scores in ``[0, 1]`` for all units so the
+      top-20% Jaccard rule produces size-matched sets.
+
+    Hard 1D cluster label vectors are rejected so hard partitions do not enter
+    the top-20% overlap matrix.
     """
-    raise NotImplementedError(
-        "TODO: soft Space-GM or CytoCommunity community scores. "
-        "Hard cluster labels stay out of the top-20% overlap matrix. "
-        f"embeddings type is {type(embeddings).__name__}."
-    )
+    resolved_mode = str(mode).lower()
+    if isinstance(embeddings, pd.DataFrame):
+        #你甚至还能跑cytoCommunity版本的
+        prob_cols = _soft_probability_columns(embeddings)
+        if resolved_mode == "auto":
+            resolved_mode = "probabilities" if prob_cols else "kmeans"
+        if resolved_mode in {"probabilities", "cytocommunity", "soft"}:
+            cols = prob_cols if prob_cols else _numeric_feature_columns(embeddings)
+        else:
+            cols = _numeric_feature_columns(embeddings)
+        if unit_ids is not None:
+            matrix = _align_frame_to_units(embeddings, cols, unit_ids)
+        else:
+            matrix = embeddings[cols].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
+    else:
+        raw = np.asarray(embeddings)
+        if raw.ndim == 1:
+            raise ValueError(
+                "Hard 1D cluster labels cannot enter the top-20% overlap matrix; "
+                "pass 2D GNN embeddings or 2D soft community probabilities."
+            )
+        if raw.ndim != 2:
+            raise ValueError(f"embeddings must be 2D, got shape {raw.shape}")
+        matrix = raw.astype(np.float64, copy=False)
+        if resolved_mode == "auto":
+            resolved_mode = "kmeans"
+
+    if resolved_mode in {"probabilities", "cytocommunity", "soft"}:
+        finite = np.isfinite(matrix)
+        if finite.any() and float(np.min(matrix[finite])) < -1e-12:
+            raise ValueError("Soft community probabilities must be non-negative")
+        return np.where(finite, np.clip(matrix, 0.0, None), np.nan)
+
+    n_rows = matrix.shape[0]
+    # fit_mask: 用来拟合簇中心的行
+    if fit_mask is not None:
+        fit_rows = np.asarray(fit_mask, dtype=bool)
+        if fit_rows.shape != (n_rows,):
+            raise ValueError("fit_mask must match the number of rows in embeddings")
+    elif attribution_scores is not None:
+        attr = np.asarray(attribution_scores, dtype=float)
+        if attr.shape != (n_rows,):
+            raise ValueError("attribution_scores must match the number of rows in embeddings")
+        fit_rows = top_fraction_mask(attr, fraction=high_attribution_fraction, unit_ids=unit_ids)
+    else:
+        fit_rows = np.ones(n_rows, dtype=bool)
+
+    if resolved_mode == "kmeans":
+        return _soft_kmeans_scores(
+            matrix,
+            n_clusters=n_communities,
+            fit_rows=fit_rows,
+            seed=seed,
+            standardize=standardize,
+            temperature=temperature,
+        )
+    if resolved_mode == "gmm":
+        return _soft_gmm_scores(
+            matrix,
+            n_clusters=n_communities,
+            fit_rows=fit_rows,
+            seed=seed,
+            standardize=standardize,
+        )
+    if resolved_mode == "leiden":
+        return _soft_leiden_scores(
+            matrix,
+            fit_rows=fit_rows,
+            seed=seed,
+            standardize=standardize,
+            knn=knn,
+            resolution=resolution,
+            temperature=temperature,
+        )
+    raise ValueError(f"Unknown Space-GM/CytoCommunity mode: {mode!r}")
 
 
-def load_shap_cluster_scores(shap_vectors):
-    """TODO: soft responsibilities from clustering per-window SHAP vectors.
+def load_shap_cluster_scores(
+    shap_vectors,
+    *,
+    n_clusters: int = N_PROTOTYPES,
+    method: str = "gmm",
+    fit_mask=None,
+    unit_ids=None,
+    standardize: bool = True,
+    seed: int = DEFAULT_SEED,
+    temperature: float | None = None,
+) -> np.ndarray:
+    """Soft cluster responsibilities :math:`c_{i,k}` from per-window SHAP vectors.
 
-    Lasso yields one coefficient vector per fitted model, not a vector per
-    window, so Lasso is not clustered here.
+    ``shap_vectors`` must be a 2D ``(N, F)`` array or DataFrame of per-window
+    attribution vectors :math:`\\phi_i`. A 1D Lasso model coefficient vector is
+    rejected because Lasso does not produce one vector per window.
     """
-    raise NotImplementedError(
-        "TODO: cluster per-window SHAP vectors on the pool and use soft "
-        "responsibilities as c_i,k. Do not cluster Lasso coefficients. "
-        f"shap_vectors type is {type(shap_vectors).__name__}."
-    )
+    if isinstance(shap_vectors, pd.DataFrame):
+        cols = _numeric_feature_columns(shap_vectors)
+        if unit_ids is not None:
+            matrix = _align_frame_to_units(shap_vectors, cols, unit_ids)
+        else:
+            matrix = shap_vectors[cols].apply(pd.to_numeric, errors="coerce").to_numpy(dtype=np.float64)
+    else:
+        raw = np.asarray(shap_vectors, dtype=np.float64)
+        if raw.ndim != 2:
+            raise ValueError(
+                "shap_vectors must be 2D per-window attribution vectors (N, F); "
+                "a 1D Lasso coefficient vector cannot be clustered here."
+            )
+        matrix = raw
+
+    n_rows = matrix.shape[0]
+    if fit_mask is not None:
+        fit_rows = np.asarray(fit_mask, dtype=bool)
+        if fit_rows.shape != (n_rows,):
+            raise ValueError("fit_mask must match the number of rows in shap_vectors")
+    else:
+        fit_rows = np.ones(n_rows, dtype=bool)
+
+    resolved = str(method).lower()
+    if resolved == "gmm":
+        return _soft_gmm_scores(
+            matrix,
+            n_clusters=n_clusters,
+            fit_rows=fit_rows,
+            seed=seed,
+            standardize=standardize,
+        )
+    if resolved == "kmeans":
+        return _soft_kmeans_scores(
+            matrix,
+            n_clusters=n_clusters,
+            fit_rows=fit_rows,
+            seed=seed,
+            standardize=standardize,
+            temperature=temperature,
+        )
+    raise ValueError(f"Unknown SHAP clustering method: {method!r}")

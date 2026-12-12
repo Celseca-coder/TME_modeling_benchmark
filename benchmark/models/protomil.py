@@ -283,6 +283,23 @@ class ProtoMILModel(RegionModel):
             scores, _ = self._net.contribution(self._bag_tensor(bag))
             return scores.detach().cpu().numpy().astype(np.float64, copy=False)
 
+    # Prototype similarities
+    def prototype_similarities(self, bag: np.ndarray, positive_only: bool = True) -> np.ndarray:
+        """Per-window prototype similarities ``h_{i,k}`` in window-row order.
+
+        Returns shape ``(n, N_PROTO)`` for the positive-class prototypes ``P^1``
+        when ``positive_only`` is True, or ``(n, 2 * N_PROTO)`` for ``P^0 ∪ P^1``.
+        """
+        self._net.eval()
+        width = self._net.n_proto if positive_only else 2 * self._net.n_proto
+        with torch.no_grad():
+            if len(bag) == 0:
+                return np.zeros((0, width), dtype=np.float64)
+            hidden, _ = self._net.similarities(self._net.parts(self._bag_tensor(bag)))
+            if positive_only:
+                hidden = hidden[:, self._net.n_proto :]
+            return hidden.detach().cpu().numpy().astype(np.float64, copy=False)
+
     def leave_one_out_scores(self, bag: np.ndarray) -> np.ndarray:
         """``π(X) - π(X without i)``. Missing when the bag has fewer than two windows."""
         self._net.eval()

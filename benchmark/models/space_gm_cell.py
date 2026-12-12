@@ -90,6 +90,15 @@ class SpaceGMCellModel(nn.Module):
             embedded = embedded * mask.reshape(-1, 1).to(embedded.dtype)
         return embedded
 
+    def subgraph_embedding(self, features: torch.Tensor, edge_index: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        """Mean-pooled last-layer GNN embedding ``h_i`` for one subgraph."""
+        if features.shape[0] == 0:
+            raise ValueError("An empty subgraph is not a training sample.")
+        hidden = self.embed(features, mask)
+        for conv in self.convs:
+            hidden = torch.relu(conv(hidden, edge_index))
+        return hidden.mean(dim=0)
+
     def subgraph_logit(self, features: torch.Tensor, edge_index: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
         """One logit for one subgraph.
 
@@ -97,12 +106,7 @@ class SpaceGMCellModel(nn.Module):
         # TODO: h is the mean of z_k over the nodes in this subgraph, not the center row.
         # TODO: return MLP(h) as a logit. An empty subgraph is not a training sample.
         """
-        if features.shape[0] == 0:
-            raise ValueError("An empty subgraph is not a training sample.")
-        hidden = self.embed(features, mask)
-        for conv in self.convs:
-            hidden = torch.relu(conv(hidden, edge_index))
-        return self.mlp(hidden.mean(dim=0)).reshape(())
+        return self.mlp(self.subgraph_embedding(features, edge_index, mask)).reshape(())
 
     def fit(self, subgraphs: list[dict], y: np.ndarray) -> "SpaceGMCellModel":
         """One BCEWithLogits term per subgraph. ``y[s]`` is the region label of subgraph ``s``.

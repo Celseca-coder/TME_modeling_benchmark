@@ -77,7 +77,7 @@ def evaluate_rf_mdi(
         ytr = labeled.set_index("row_id")["y_bag"].astype(float)
         model = RandomForestModel(seed=seed + k, n_estimators=n_estimators).fit(Xtr, ytr)
         from benchmark.motifs.checkpoints import rf_payload, save_fold
-        save_fold(checkpoint_dir, k, rf_payload(model))
+        save_fold(checkpoint_dir, k, rf_payload(model, val_regions=[str(r) for r in va_regs]))
         scores = pd.Series(rf_window_scores(model, va[feat_cols]), index=va.index)
         loc = within_region_auroc(va["y_w"], scores, va["region_id"])
         loc.update(within_region_topk(va["y_w"], scores, va["region_id"]))

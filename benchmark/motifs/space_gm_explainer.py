@@ -165,3 +165,62 @@ def window_scores(
     if loo is not None:
         columns.append("score_loo")
     return pd.DataFrame(rows, columns=columns)
+
+
+def cell_embeddings(model: SpaceGMCellModel, graph: dict) -> np.ndarray:
+    """Return unmasked 3-hop subgraph GNN embeddings ``h_i``, shape ``(N, emb_dim)``."""
+    n_cells = int(graph["x"].shape[0])
+    if n_cells == 0:
+        return np.zeros((0, int(model.emb_dim)), dtype=np.float32)
+    subgraphs = _region_subgraphs(graph)
+    model.eval()
+    rows = []
+    with torch.no_grad():
+        for subgraph in subgraphs:
+            if subgraph["C"].shape[0] == 0:
+                rows.append(np.full(int(model.emb_dim), np.nan, dtype=np.float32))
+                continue
+            features = torch.tensor(subgraph["C"], dtype=torch.float32, device=model.device)
+            edges = torch.tensor(subgraph["edge_index"], dtype=torch.int64, device=model.device)
+            emb = model.subgraph_embedding(features, edges)
+            rows.append(emb.detach().cpu().numpy().astype(np.float32, copy=False))
+    return np.vstack(rows)
+
+
+def window_embeddings(
+    region: RegionData,
+    cell_emb: np.ndarray,
+    cell_mask: np.ndarray | None = None,
+) -> pd.DataFrame:
+    """Average per-cell GNN embeddings (and optional attribution mask) onto 100 µm windows."""
+    from benchmark.features.window_grid import iter_windows
+
+    emb = np.asarray(cell_emb, dtype=np.float64)
+    if emb.ndim != 2:
+        raise ValueError(f"cell_emb must be 2D, got shape {emb.shape}")
+    width = int(emb.shape[1])
+    mask_vals = None if cell_mask is None else np.asarray(cell_mask, dtype=np.float64)
+    emb_cols = [f"emb_{j}" for j in range(width)]
+    rows = []
+    for window in iter_windows(region):
+        chosen = np.asarray(window.inside, dtype=bool)
+        count = int(chosen.sum())
+        if count == 0:
+            continue
+        mean_emb = np.nanmean(emb[chosen], axis=0)
+        row: dict[str, object] = {
+            "window_id": int(window.window_id),
+            "cx_um": float(window.center_um[0]),
+            "cy_um": float(window.center_um[1]),
+            "n_cells": count,
+        }
+        if mask_vals is not None:
+            row["attribution"] = float(np.nanmean(mask_vals[chosen]))
+        for col, val in zip(emb_cols, mean_emb.tolist()):
+            row[col] = float(val)
+        rows.append(row)
+    columns = ["window_id", "cx_um", "cy_um", "n_cells"]
+    if mask_vals is not None:
+        columns.append("attribution")
+    columns.extend(emb_cols)
+    return pd.DataFrame(rows, columns=columns)

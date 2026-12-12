@@ -53,6 +53,8 @@ FEATURE_DIR = Path(
 DEFAULT_FAMILIES = ("composition", "density", "mixing", "point_pattern")
 METHODS = ("attention", "rf", "window_gnn", "gradcam")
 # TODO: append "window_gnn" when the 1in3 / 1in5 packs should score φ_w too.
+# TODO: optionally register "eva_probe" (or run scripts/eval_eva_probe_window_importance.py
+#       --pack 1in3 / --pack 1in5) and include "eva_probe" in assemble().
 
 
 def _out_dir(pack: str, label: str) -> Path:
