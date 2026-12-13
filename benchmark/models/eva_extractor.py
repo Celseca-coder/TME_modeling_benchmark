@@ -66,6 +66,11 @@ class FrozenEVAExtractor:
         self.pool = str(pool)
         self.batch_size = int(batch_size)
         self.device = _resolve_device(device)
+        if self.device.type == "cuda" and "EVA_GPU_MEMORY_FRACTION" in os.environ:
+            fraction = float(os.environ["EVA_GPU_MEMORY_FRACTION"])
+            if not 0.0 < fraction <= 1.0:
+                raise ValueError("EVA_GPU_MEMORY_FRACTION must be in (0, 1]")
+            torch.cuda.set_per_process_memory_fraction(fraction, device=self.device)
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path is not None else None
         self.pretrained = bool(pretrained)
         self._model: torch.nn.Module | None = None
