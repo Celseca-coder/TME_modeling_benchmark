@@ -269,7 +269,7 @@ def gradcam_tag_matches(directory: str | Path | None) -> bool:
         and payload.get("score") == "gradcam+loo"
     )
 
-
+# 计算要probe多少个layer的embedding
 def eva_probe_payload(
     probes_by_layer: dict[int, object],
     *,
@@ -286,7 +286,18 @@ def eva_probe_payload(
     #       probes={int(k): probe.to_payload(int(k)) for k, probe in probes_by_layer.items()}.
     # TODO: EVA backbone weights are frozen and NOT saved inside fold checkpoints.
     """
-    raise NotImplementedError("TODO: implement eva_probe_payload")
+    return {
+        "kind": "eva_probe",
+        "score": "probe",
+        "model_name": str(model_name),
+        "pool": str(pool),
+        "color_mode": str(color_mode),
+        "probed_layers": sorted(int(k) for k in probes_by_layer),
+        "probes": {
+            int(k): probe.to_payload(int(k))
+            for k, probe in probes_by_layer.items()
+        },
+    }
 
 
 def eva_probe_tag_matches(
@@ -306,5 +317,32 @@ def eva_probe_tag_matches(
     #       so changing EVA backbone / pooling / layers triggers refitting.
     # TODO: return False on missing directory, missing file, or corrupted/foreign checkpoint.
     """
-    raise NotImplementedError("TODO: implement eva_probe_tag_matches")
+    if directory is None:
+        return False
+    files = sorted(Path(directory).glob("fold*.pt"))
+    if not files:
+        return False
+    try:
+        try:
+            payload = torch.load(files[0], map_location="cpu", weights_only=False)
+        except TypeError:
+            payload = torch.load(files[0], map_location="cpu")
+    except Exception:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("kind") != "eva_probe" or payload.get("score") != "probe":
+        return False
+    if model_name is not None and payload.get("model_name") != str(model_name):
+        return False
+    if pool is not None and payload.get("pool") != str(pool):
+        return False
+    if color_mode is not None and payload.get("color_mode") != str(color_mode):
+        return False
+    if probed_layers is not None:
+        saved = set(int(k) for k in payload.get("probed_layers", []))
+        if not {int(k) for k in probed_layers}.issubset(saved):
+            return False
+    return True
+
 

@@ -74,8 +74,10 @@ METHOD_SPECS = (
     ("window_gnn_loo", "window GNN explainer", "GNN LOO"),
     ("gradcam", "window CNN Grad-CAM", "Grad-CAM"),
     ("gradcam_loo", "window CNN Grad-CAM", "Grad-CAM LOO"),
-    # TODO: ("eva_probe", "EVA + Embedding Probe", "EVA probe"),
-    #       or per-layer entries ("eva_probe_layer3", ...), no LOO_METHOD key.
+    ("eva_probe_layer3", "EVA + Embedding Probe", "EVA L3"),
+    ("eva_probe_layer6", "EVA + Embedding Probe", "EVA L6"),
+    ("eva_probe_layer9", "EVA + Embedding Probe", "EVA L9"),
+    ("eva_probe_layer12", "EVA + Embedding Probe", "EVA L12"),
 )
 LOO_METHOD = {
     "lasso": "lasso_loo",
@@ -474,9 +476,8 @@ def write_wide(long_df: pd.DataFrame, dest: Path) -> None:
 
 def assemble(out_dir: Path) -> None:
     frames = []
-    for method in ("lasso", "gated", "mlp", "rf", "additive", "window_gnn", "gradcam"):
+    for method in ("lasso", "gated", "mlp", "rf", "additive", "window_gnn", "gradcam", "eva_probe"):
         # TODO: also read window_gnn.csv when that runner writes it.
-        # TODO: also read eva_probe.csv once EVA probe results are written here.
         path = out_dir / f"{method}.csv"
         if path.exists():
             frames.append(pd.read_csv(path))

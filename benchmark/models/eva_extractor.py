@@ -21,6 +21,12 @@ from typing import Sequence
 import numpy as np
 import pandas as pd
 import torch
+import json
+import os
+import re
+import tempfile
+
+from benchmark.features.window_raster import rasterize_region_windows
 
 from benchmark.data.dataset import RegionData
 from benchmark.features.window_raster import (
@@ -38,7 +44,7 @@ DEFAULT_EVA_MODEL = "eva02_base_patch14_224.mim_in22k"
 DEFAULT_PROBED_LAYERS: tuple[int, ...] = (3, 6, 9, 12)
 VALID_POOL_MODES = ("cls", "mean_patch")
 
-
+# 懒加载
 class FrozenEVAExtractor:
     """Frozen pre-trained EVA ViT wrapper that extracts multi-layer window embeddings."""
 
@@ -51,6 +57,7 @@ class FrozenEVAExtractor:
         device: str = "auto",
         checkpoint_path: str | Path | None = None,
         pretrained: bool = True,
+        backbone: torch.nn.Module | None = None,
     ) -> None:
         if pool not in VALID_POOL_MODES:
             raise ValueError(f"pool must be one of {VALID_POOL_MODES}, got {pool!r}")
@@ -67,16 +74,37 @@ class FrozenEVAExtractor:
         self.channel_mean: tuple[float, float, float] = EVA_CHANNEL_MEAN
         self.channel_std: tuple[float, float, float] = EVA_CHANNEL_STD
 
-        # TODO: lazy-import timm (or custom EVA loader) and instantiate the vanilla
-        #       EVA ViT without classification head / without masking during inference.
-        # TODO: if ``checkpoint_path`` is provided, load local weights cleanly so
-        #       offline HPC nodes without internet access can run.
-        # TODO: read ``self.channel_mean`` / ``self.channel_std`` from timm data_config
-        #       when available, and set ``self.embed_dim`` and ``self.num_layers``.
-        # TODO: validate every k in ``self.probed_layers`` satisfies 1 <= k <= num_layers.
-        # TODO: freeze all parameters (``param.requires_grad_(False)``) and put model
-        #       in ``eval()`` mode.
-        raise NotImplementedError("TODO: load and freeze EVA ViT in FrozenEVAExtractor.__init__")
+        if backbone is not None:
+            model = backbone
+        else:
+            import timm
+
+            use_pretrained = self.pretrained and (self.checkpoint_path is None)
+            model = timm.create_model(self.model_name, pretrained=use_pretrained, num_classes=0)
+            if self.checkpoint_path is not None:
+                try:
+                    raw = torch.load(self.checkpoint_path, map_location="cpu", weights_only=False)
+                except TypeError:
+                    raw = torch.load(self.checkpoint_path, map_location="cpu")
+                state = raw.get("model", raw.get("state_dict", raw)) if isinstance(raw, dict) else raw
+                model.load_state_dict(state, strict=False)
+            data_cfg = timm.data.resolve_model_data_config(model)
+            if "mean" in data_cfg and "std" in data_cfg:
+                self.channel_mean = tuple(float(x) for x in data_cfg["mean"])
+                self.channel_std = tuple(float(x) for x in data_cfg["std"])
+
+        if not hasattr(model, "blocks"):
+            raise ValueError(f"Model {self.model_name!r} does not expose Transformer `.blocks`.")
+        self.num_layers = int(len(model.blocks))
+        self.embed_dim = int(getattr(model, "embed_dim", getattr(model, "num_features", 0)))
+        for k in self.probed_layers:
+            if k < 1 or k > self.num_layers:
+                raise ValueError(f"Probed layer {k} out of range [1, {self.num_layers}].")
+        for param in model.parameters():
+            param.requires_grad_(False)
+        model.eval()
+        self._model = model.to(self.device)
+
 
     def _aggregate_tokens(self, tokens: torch.Tensor) -> torch.Tensor:
         """Aggregate block output ``Z_{w, k}`` of shape ``(B, N + num_prefix, d_eva)``.
@@ -88,7 +116,10 @@ class FrozenEVAExtractor:
         # TODO: decide whether to apply final LayerNorm on the last layer only or keep
         #       raw block outputs consistent across all probed layers.
         """
-        raise NotImplementedError("TODO: implement FrozenEVAExtractor._aggregate_tokens")
+        if self.pool == "cls":
+            return tokens[:, 0, :]
+        num_prefix = int(getattr(self._model, "num_prefix_tokens", 1))
+        return tokens[:, num_prefix:, :].mean(dim=1)
 
     @torch.no_grad()
     def extract_batch(
@@ -106,7 +137,44 @@ class FrozenEVAExtractor:
         #       move to CPU float32 numpy arrays.
         # TODO: handle B == 0 cleanly -> ``{k: np.zeros((0, d_eva), dtype=np.float32)}``.
         """
-        raise NotImplementedError("TODO: implement FrozenEVAExtractor.extract_batch")
+        assert self._model is not None and self.embed_dim is not None
+        self._model.eval()
+        if isinstance(images, torch.Tensor):
+            total = int(images.shape[0])
+        else:
+            images = np.asarray(images, dtype=np.float32)
+            total = int(images.shape[0])
+        if total == 0:
+            return {k: np.zeros((0, self.embed_dim), dtype=np.float32) for k in self.probed_layers}
+        collected: dict[int, list[np.ndarray]] = {k: [] for k in self.probed_layers}
+        captured: dict[int, torch.Tensor] = {}
+        handles = []
+        def _make_hook(layer_idx: int):
+            def _hook(_module, _inp, output):
+                out = output[0] if isinstance(output, (tuple, list)) else output
+                captured[layer_idx] = out.detach()
+            return _hook
+        try:
+            for k in self.probed_layers:
+                handles.append(self._model.blocks[k - 1].register_forward_hook(_make_hook(k)))
+            for start in range(0, total, self.batch_size):
+                end = min(start + self.batch_size, total)
+                batch = images[start:end]
+                if not isinstance(batch, torch.Tensor):
+                    batch = torch.from_numpy(np.ascontiguousarray(batch, dtype=np.float32))
+                batch = batch.to(self.device, dtype=torch.float32, non_blocking=True)
+                captured.clear()
+                if hasattr(self._model, "forward_features"):
+                    self._model.forward_features(batch)
+                else:
+                    self._model(batch)
+                for k in self.probed_layers:
+                    agg = self._aggregate_tokens(captured[k])
+                    collected[k].append(agg.detach().cpu().numpy().astype(np.float32, copy=False))
+        finally:
+            for h in handles:
+                h.remove()
+        return {k: np.concatenate(collected[k], axis=0) for k in self.probed_layers}
 
     def extract_region(
         self,
@@ -118,15 +186,20 @@ class FrozenEVAExtractor:
         radius_px: int = DEFAULT_CELL_RADIUS_PX,
         background: tuple[float, float, float] = DEFAULT_BACKGROUND_RGB,
     ) -> tuple[dict[int, np.ndarray], pd.DataFrame]:
-        """Rasterize all non-empty windows of a region and extract ``{k: (K, d_eva)}``.
-
-        # TODO: call ``benchmark.features.window_raster.rasterize_region_windows``
-        #       using ``self.channel_mean`` and ``self.channel_std``.
-        # TODO: pass the normalized ``(K, 3, H, W)`` batch to ``self.extract_batch``.
-        # TODO: return ``(embeddings_by_layer, meta_df)``.
-        """
-        raise NotImplementedError("TODO: implement FrozenEVAExtractor.extract_region")
-
+        """Rasterize all non-empty windows of a region and extract ``{k: (K, d_eva)}``."""
+        images, meta = rasterize_region_windows(
+            region,
+            palette=palette,
+            cell_colors_rgb=cell_colors_rgb,
+            image_size=image_size,
+            radius_px=radius_px,
+            background=background,
+            normalize=True,
+            mean=self.channel_mean,
+            std=self.channel_std,
+        )
+        embeddings = self.extract_batch(images)
+        return embeddings, meta
 
 def cache_tag(
     model_name: str,
@@ -140,7 +213,8 @@ def cache_tag(
     # TODO: sanitize ``model_name`` (replace '/' and '.' with '_') and combine
     #       ``model_name, pool, color_mode, radius_px, image_size`` into one tag.
     """
-    raise NotImplementedError("TODO: implement cache_tag")
+    safe_model = re.sub(r"[^A-Za-z0-9_-]+", "_", str(model_name)).strip("_")
+    return f"{safe_model}__pool-{pool}__color-{color_mode}__r{int(radius_px)}__img{int(image_size)}"
 
 
 def cache_path(
@@ -166,8 +240,28 @@ def save_region_embeddings(
     # TODO: store ``layer_{k}`` float32 arrays, ``window_id``, ``cx_um``, ``cy_um``,
     #       ``n_cells``, and serialized JSON ``config`` inside the ``.npz`` archive.
     """
-    raise NotImplementedError("TODO: implement save_region_embeddings")
-
+    dest = Path(path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    arrays: dict[str, np.ndarray] = {
+        "layers": np.asarray(sorted(int(k) for k in embeddings_by_layer), dtype=np.int32),
+        "window_id": meta["window_id"].to_numpy(dtype=np.int64) if len(meta) else np.zeros(0, dtype=np.int64),
+        "cx_um": meta["cx_um"].to_numpy(dtype=np.float64) if len(meta) else np.zeros(0, dtype=np.float64),
+        "cy_um": meta["cy_um"].to_numpy(dtype=np.float64) if len(meta) else np.zeros(0, dtype=np.float64),
+        "n_cells": meta["n_cells"].to_numpy(dtype=np.int64) if len(meta) else np.zeros(0, dtype=np.int64),
+        "config_json": np.asarray(json.dumps(config, sort_keys=True)),
+    }
+    for k, arr in embeddings_by_layer.items():
+        arrays[f"layer_{int(k)}"] = np.asarray(arr, dtype=np.float32)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_eva_", suffix=".npz", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            np.savez(handle, **arrays)
+        os.replace(tmp_name, dest)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.remove(tmp_name)
+        raise
+    return dest
 
 def load_region_embeddings(
     path: str | Path,
@@ -181,4 +275,30 @@ def load_region_embeddings(
     # TODO: reconstruct ``embeddings_by_layer`` (dict[int, np.ndarray]), ``meta`` DataFrame,
     #       and ``config`` dict.
     """
-    raise NotImplementedError("TODO: implement load_region_embeddings")
+    src = Path(path)
+    if not src.is_file():
+        return None
+    try:
+        with np.load(src, allow_pickle=False) as data:
+            saved_layers = [int(k) for k in data["layers"].tolist()]
+            if expected_layers is not None:
+                needed = {int(k) for k in expected_layers}
+                if not needed.issubset(set(saved_layers)):
+                    return None
+                target_layers = sorted(needed)
+            else:
+                target_layers = sorted(saved_layers)
+            embeddings = {
+                k: np.asarray(data[f"layer_{k}"], dtype=np.float32)
+                for k in target_layers
+            }
+            meta = pd.DataFrame({
+                "window_id": data["window_id"].astype(np.int64),
+                "cx_um": data["cx_um"].astype(np.float64),
+                "cy_um": data["cy_um"].astype(np.float64),
+                "n_cells": data["n_cells"].astype(np.int64),
+            })
+            config = json.loads(str(data["config_json"].item()))
+    except Exception:
+        return None
+    return embeddings, meta, config

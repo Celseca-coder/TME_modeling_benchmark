@@ -38,7 +38,6 @@ def _synthetic_region(region_id: str = "r0") -> RegionData:
     )
 
 
-@unittest.skip("TODO: unskip once window_raster, eva_extractor, and eva_probe are implemented")
 class EVAProbeTest(unittest.TestCase):
     def test_palette_is_deterministic_and_distinct(self):
         from benchmark.features.window_raster import build_cell_type_palette
@@ -115,11 +114,58 @@ class EVAProbeTest(unittest.TestCase):
         np.testing.assert_allclose(restored.predict_scores(x), scores, atol=1e-6)
 
     def test_eva_extractor_keeps_all_backbone_weights_frozen(self):
-        # TODO: use a lightweight mock ViT or timm tiny model to assert:
-        #       1) all backbone parameters have requires_grad == False and grad is None
-        #       2) extract_batch returns shapes (B, d_eva) for every k in K_probe
-        #       3) 'cls' and 'mean_patch' produce distinct embeddings of shape (B, d_eva)
-        raise NotImplementedError("TODO: add mock ViT test for FrozenEVAExtractor")
+        import torch
+        from torch import nn
+        from benchmark.models.eva_extractor import FrozenEVAExtractor
+
+        class _DummyBlock(nn.Module):
+            def __init__(self, dim: int):
+                super().__init__()
+                self.proj = nn.Linear(dim, dim)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return torch.relu(self.proj(x))
+
+        class _MockEVA(nn.Module):
+            def __init__(self, dim: int = 16, depth: int = 4, n_patches: int = 9):
+                super().__init__()
+                self.embed_dim = dim
+                self.num_prefix_tokens = 1
+                self.n_patches = n_patches
+                self.cls_token = nn.Parameter(torch.randn(1, 1, dim))
+                self.patch_proj = nn.Linear(3, dim)
+                self.blocks = nn.ModuleList([_DummyBlock(dim) for _ in range(depth)])
+
+            def forward_features(self, x: torch.Tensor) -> torch.Tensor:
+                b = x.shape[0]
+                pooled = x.mean(dim=(-2, -1))
+                patches = self.patch_proj(pooled).unsqueeze(1).repeat(1, self.n_patches, 1)
+                tokens = torch.cat([self.cls_token.expand(b, -1, -1), patches], dim=1)
+                for blk in self.blocks:
+                    tokens = blk(tokens)
+                return tokens
+
+        imgs = np.random.default_rng(0).normal(size=(5, 3, 224, 224)).astype(np.float32)
+
+        ext_cls = FrozenEVAExtractor(
+            model_name="mock_eva", probed_layers=(2, 4), pool="cls",
+            batch_size=2, device="cpu", backbone=_MockEVA(),
+        )
+        out_cls = ext_cls.extract_batch(imgs)
+        self.assertEqual(set(out_cls.keys()), {2, 4})
+        self.assertEqual(out_cls[2].shape, (5, 16))
+        self.assertEqual(out_cls[4].shape, (5, 16))
+        for param in ext_cls._model.parameters():
+            self.assertFalse(param.requires_grad)
+            self.assertIsNone(param.grad)
+
+        ext_mean = FrozenEVAExtractor(
+            model_name="mock_eva", probed_layers=(2, 4), pool="mean_patch",
+            batch_size=2, device="cpu", backbone=_MockEVA(),
+        )
+        out_mean = ext_mean.extract_batch(imgs)
+        self.assertEqual(out_mean[2].shape, (5, 16))
+        self.assertFalse(np.allclose(out_cls[2], out_mean[2]))
 
 
 if __name__ == "__main__":
