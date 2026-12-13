@@ -212,6 +212,8 @@ def evaluate_task(packs, markers, bags, windows, dataset, motif, knn, args, out_
     task_dir.mkdir(parents=True, exist_ok=True)
     fold_rows = []
     for fold_id, (train_regions, test_regions) in enumerate(folds):
+        if args.folds is not None and fold_id not in args.folds:
+            continue
         score_path = task_dir / f"fold{fold_id}_windows.csv"
         if score_path.exists() and not args.rerun:
             saved = pd.read_csv(score_path)
@@ -344,6 +346,10 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--data-root", default=DATA_ROOT)
     parser.add_argument("--datasets", nargs="*", default=None)
+    parser.add_argument("--folds", nargs="+", type=int, choices=range(5), default=None,
+                        help="Only evaluate these fold IDs (0-4); useful for one worker per GPU.")
+    parser.add_argument("--metrics-path", type=Path, default=None,
+                        help="Private metrics file for a parallel worker; defaults to shared fold_metrics.csv.")
     parser.add_argument("--rerun", action="store_true")
     parser.add_argument(
         "--out-dir",
@@ -362,6 +368,13 @@ def main() -> None:
         by_dataset.setdefault(dataset, []).append(motif)
     metric_rows = []
     for dataset, motifs in by_dataset.items():
+        pending = [
+            (motif, fold) for motif in motifs for fold in (args.folds if args.folds is not None else range(5))
+            if args.rerun or not (out_dir / dataset / motif / f"fold{fold}_windows.csv").exists()
+        ]
+        if not pending:
+            print(f"skip completed {dataset} knn={args.knn}", flush=True)
+            continue
         print(f"start {dataset} knn={args.knn}", flush=True)
         loaded = _load_regions(dataset, args.data_root)
         _win_path, bag_path = _label_paths(dataset)
@@ -372,6 +385,9 @@ def main() -> None:
             usecols=["region_id", "window_id", "motif_id", "label"],
         )
         for motif in motifs:
+            if not any(item[0] == motif for item in pending):
+                print(f"skip completed {dataset} {motif} knn={args.knn}", flush=True)
+                continue
             print(f"start {dataset} {motif} knn={args.knn}", flush=True)
             result = evaluate_task(
                 loaded["regions"], loaded["markers"], bags, windows,
@@ -382,7 +398,7 @@ def main() -> None:
         del loaded
         print(f"done {dataset} knn={args.knn}", flush=True)
     if metric_rows:
-        path = out_dir / "fold_metrics.csv"
+        path = args.metrics_path or out_dir / "fold_metrics.csv"
         frame = pd.DataFrame(metric_rows)
         if path.exists() and not args.rerun:
             frame = pd.concat([pd.read_csv(path), frame], ignore_index=True)

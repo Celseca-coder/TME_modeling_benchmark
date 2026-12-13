@@ -105,6 +105,19 @@ class CytoCommunityTest(unittest.TestCase):
         self.assertEqual(soft.shape, (6, 2))
         self.assertTrue(np.allclose(soft.sum(axis=1), 1.0, atol=1e-4))
 
+    def test_supervised_fit_builds_each_graph_only_once(self):
+        model = SupervisedCytoCommunity(
+            n_communities=2, hidden_dim=4, epochs=3, device="cpu",
+        )
+        xy = np.column_stack((np.arange(6, dtype=np.float32), np.zeros(6, dtype=np.float32)))
+        regions = [
+            {"x": np.ones((6, 3), dtype=np.float32), "xy": xy, "y": float(label), "knn": 1}
+            for label in (0, 1)
+        ]
+        with patch("benchmark.features.cell_knn_graph.knn_adjacency", wraps=knn_adjacency) as graph:
+            model.fit(regions)
+        self.assertEqual(graph.call_count, len(regions))
+
     def test_explainer_masks_cells_and_windows_average_phi(self):
         model = SupervisedCytoCommunity(
             n_communities=2, hidden_dim=4, epochs=1, device="cpu", seed=0,

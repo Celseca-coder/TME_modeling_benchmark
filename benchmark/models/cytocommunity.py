@@ -364,8 +364,8 @@ class SupervisedCytoCommunity:
     def fit(self, regions: list[dict]) -> "SupervisedCytoCommunity":
         """Minimize the mean of L over the regions, one Adam step per epoch.
 
-        Each item has ``x``, ``xy``, ``y``, and ``knn``. The adjacency is built
-        inside the epoch so the fold does not keep every dense graph at once.
+        Each item has ``x``, ``xy``, ``y``, and ``knn``. Graphs are computed
+        once on the CPU and moved to the device one region at a time.
         """
         from benchmark.features.cell_knn_graph import knn_adjacency
 
@@ -375,27 +375,37 @@ class SupervisedCytoCommunity:
         ]
         if not usable:
             raise ValueError("Supervised CytoCommunity needs at least one labeled region.")
+        # Coordinates and k never change during training; rebuilding the
+        # cKDTree and dense adjacency for every epoch wastes CPU time.
+        graphs = []
+        for region in usable:
+            adjacency, degree = knn_adjacency(region["xy"], k=int(region["knn"]))
+            # Keep the CPU cache compact: an N×N float32 graph is costly
+            # when several GPU workers load the same dataset.
+            graphs.append((
+                region["x"], np.packbits(adjacency.astype(np.uint8), axis=1),
+                adjacency.shape[1], np.diag(degree).copy(), float(region["y"]),
+            ))
         self._build(int(usable[0]["x"].shape[1]))
         optimizer = torch.optim.Adam(
             [param for module in self._modules() for param in module.parameters()],
             lr=self.lr,
             weight_decay=self.weight_decay,
         )
-        count = len(usable)
+        count = len(graphs)
         for module in self._modules():
             module.train()
         for epoch in range(self.epochs):
             optimizer.zero_grad()
-            total = 0.0
-            for region in usable:
-                adjacency, degree = knn_adjacency(region["xy"], k=int(region["knn"]))
-                loss = self._region_loss(region["x"], adjacency, degree, float(region["y"])) / count
+            total = torch.zeros((), device=self.device)
+            for features, packed, n_nodes, degree, label in graphs:
+                adjacency = np.unpackbits(packed, axis=1, count=n_nodes).astype(np.float32)
+                loss = self._region_loss(features, adjacency, degree, label) / count
                 loss.backward()
-                total += float(loss.detach().cpu())
-                del adjacency, degree, loss
+                total += loss.detach()
             optimizer.step()
             if epoch == 0 or epoch + 1 == self.epochs or (epoch + 1) % 50 == 0:
-                print(f"  epoch {epoch + 1}/{self.epochs} mean_L={total:.4f}", flush=True)
+                print(f"  epoch {epoch + 1}/{self.epochs} mean_L={total.item():.4f}", flush=True)
         return self
 
     def soft_assignment(self, features: np.ndarray, adjacency: np.ndarray) -> np.ndarray:
