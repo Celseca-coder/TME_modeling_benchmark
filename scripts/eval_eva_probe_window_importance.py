@@ -69,10 +69,8 @@ from benchmark.motifs.window_extractor_eval import (  # noqa: E402
 from benchmark.utils.registry import load_dataset  # noqa: E402
 from benchmark.validation.splits import safe_patient_kfold  # noqa: E402
 
-DATA_ROOT = "/inspire/ssd/tenant_predefaa-9a1b-4522-bb10-8850f313be13/global_user/0053-zoutongjin/BaguetteSota/TME/TME_benchmark_data"
-PSEUDO_ROOT = Path(
-    "/inspire/ssd/tenant_predefaa-9a1b-4522-bb10-8850f313be13/global_user/0053-zoutongjin/BaguetteSota/TME/Pseudo"
-)
+DATA_ROOT = "/autofs/nas8/tywang/tjzou/Data/TME_benchmark_data"
+PSEUDO_ROOT = Path("/autofs/nas8/tywang/tjzou")
 EXTREME_ROOT = PSEUDO_ROOT / "PseudoLabelDatasetExtreme20"
 TERTILE_ROOT = PSEUDO_ROOT / "PseudoNoisyDataset"
 PACK_SUBDIRS = {
