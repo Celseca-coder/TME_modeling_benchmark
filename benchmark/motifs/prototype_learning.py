@@ -828,7 +828,7 @@ def map_units_to_cells(unit_ids, membership) -> UnitCellSupport:
         max_unit_size=max_size,
     )
 
-
+# 把一个region中的窗口映射到其包含的细胞
 def window_cell_membership(region_id: str, region) -> dict[str, tuple[str, ...]]:
     """Build ``region_id::window_id -> tuple[region_id::cell_id, ...]`` on the 100 µm grid."""
     from benchmark.features.window_grid import iter_windows
@@ -844,7 +844,7 @@ def window_cell_membership(region_id: str, region) -> dict[str, tuple[str, ...]]
         out[f"{rid}::{int(window.window_id)}"] = tuple(cell_ids[mask].tolist())
     return out
 
-
+# 多个unit覆盖同一个cell时，将cell对unit分数取平均
 def project_unit_scores_to_cells(
     unit_ids,
     scores,

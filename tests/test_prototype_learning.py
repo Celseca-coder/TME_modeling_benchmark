@@ -43,7 +43,7 @@ from benchmark.motifs.prototype_learning import (
 )
 from benchmark.motifs.shap_mil import feature_shap_vectors, load_rf_feature_shap_from_checkpoints
 from benchmark.motifs.space_gm_explainer import cell_embeddings, window_embeddings
-from scripts.eval_prototype_learning import run_prototype_learning
+from scripts.eval_prototype_learning import _prepare_cytocommunity, run_prototype_learning
 
 
 class TopFractionTest(unittest.TestCase):
@@ -489,6 +489,36 @@ class UpstreamArtifactsTest(unittest.TestCase):
 
 
 class RunnerEndToEndTest(unittest.TestCase):
+    def test_cytocommunity_reads_gzipped_unsupervised_scores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            supervised_dir = root / "supervised"
+            unsupervised_dir = root / "unsupervised"
+            unsupervised_dir.mkdir()
+            source = pd.DataFrame({
+                "region_id": ["r0", "r0"],
+                "window_id": [0, 1],
+                "n_cells": [10, 12],
+                "prop_0": [0.8, 0.1],
+                "prop_1": [0.2, 0.9],
+            })
+            source.to_csv(
+                unsupervised_dir / "hnc_wu2022_window_scores.csv.gz",
+                index=False,
+                compression="gzip",
+            )
+            frame, scores, native_unit = _prepare_cytocommunity(
+                dataset="hnc_wu2022",
+                motif="cd8_clustering",
+                wins=source[["region_id", "window_id", "n_cells"]],
+                cyto_dir=supervised_dir,
+                unsupervised_dir=unsupervised_dir,
+            )
+
+        self.assertEqual(native_unit, "window")
+        self.assertEqual(frame["unit_id"].tolist(), ["r0::0", "r0::1"])
+        np.testing.assert_allclose(scores, [[0.8, 0.2], [0.1, 0.9]])
+
     def test_run_prototype_learning_end_to_end_all_four_methods(self):
         rng = np.random.default_rng(99)
         dataset = "hnc_wu2022"
@@ -626,6 +656,13 @@ class RunnerEndToEndTest(unittest.TestCase):
             self.assertTrue((model_df["crossing_status"] == CROSSING_STATUS).all())
             self.assertTrue((out_dir / "model_summary.csv").is_file())
             self.assertTrue((out_dir / "motif_capture_summary.csv").is_file())
+            self.assertTrue((out_dir / "skipped_tasks.csv").is_file())
+            for path in model_df["sample_pool_csv"]:
+                pool_path = Path(path)
+                self.assertTrue(pool_path.is_file())
+                pool = pd.read_csv(pool_path)
+                self.assertTrue({"unit_id", "origin", "sampling_seed", "trained_motif"} <= set(pool.columns))
+                self.assertEqual(len(pool), 25)
             for path in model_df["heatmap_path"]:
                 self.assertTrue(Path(path).is_file())
                 self.assertGreater(Path(path).stat().st_size, 0)

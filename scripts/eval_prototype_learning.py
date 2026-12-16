@@ -58,7 +58,6 @@ from benchmark.motifs.prototype_learning import (  # noqa: E402
     spatial_motif_mask,
     window_cell_membership,
 )
-from benchmark.motifs.shap_mil import load_rf_feature_shap_from_checkpoints  # noqa: E402
 from benchmark.motifs.source_select import SELECTED_MOTIF_SOURCES  # noqa: E402
 
 LABEL_ROOT = Path("/autofs/nas8/tywang/tjzou/PseudoNoisyDataset")
@@ -75,6 +74,9 @@ DEFAULT_RF_CKPT_DIR = (
 )
 DEFAULT_CYTOCOMMUNITY_DIR = (
     _CODE / "results" / "pseudo_labels" / "cytocommunity_supervised" / "knn5"
+)
+DEFAULT_CYTOCOMMUNITY_UNSUPERVISED_DIR = (
+    _CODE / "results" / "pseudo_labels" / "cytocommunity" / "knn5"
 )
 DEFAULT_SPACE_GM_DIR = (
     _CODE / "results" / "pseudo_labels" / "space_gm_cell_explainer"
@@ -171,12 +173,20 @@ def evaluate_method_task(
     scores = np.asarray(prototype_scores, dtype=np.float64)
     if scores.ndim != 2 or scores.shape[0] != units.shape[0]:
         raise ValueError("prototype_scores must be 2D and aligned with unit_ids")
+    if regions.shape != units.shape or dens.shape != units.shape:
+        raise ValueError("unit_ids, region_ids, and density must have the same length")
+    if len(set(units.tolist())) != len(units):
+        raise ValueError("unit_ids must be unique within a method task")
 
-    finite_rows = np.isfinite(scores).any(axis=1)
+    # Every selected unit must have a score for every prototype in the matrix.
+    finite_rows = np.isfinite(scores).all(axis=1)
     if eligible is None:
         ok = finite_rows
     else:
-        ok = np.asarray(eligible, dtype=bool) & finite_rows
+        eligible_mask = np.asarray(eligible, dtype=bool)
+        if eligible_mask.shape != units.shape:
+            raise ValueError("eligible must match unit_ids")
+        ok = eligible_mask & finite_rows
     if not ok.any():
         raise ValueError(f"No eligible finite units for {method} {dataset}/{trained_motif}")
 
@@ -203,6 +213,16 @@ def evaluate_method_task(
     if not eval_motifs:
         raise ValueError(f"No motifs selected for dataset {dataset!r}")
     pool_motifs = motif_scores_from_table(motif_table, eval_motifs, pool.unit_ids)
+    missing_motifs = [
+        eval_motifs[j]
+        for j in range(len(eval_motifs))
+        if not np.isfinite(pool_motifs[:, j]).any()
+    ]
+    if missing_motifs:
+        raise ValueError(
+            f"No finite score_used values in {dataset} sample pool for motifs: "
+            f"{', '.join(missing_motifs)}"
+        )
 
     result = score_prototypes_against_motifs(
         pool_proto,
@@ -219,12 +239,15 @@ def evaluate_method_task(
     heatmap_path = ""
     overlap_csv = ""
     spearman_csv = ""
+    sample_pool_csv = ""
     if out_dir is not None:
         root = Path(out_dir)
         hm_dir = root / "heatmaps" / method
         mat_dir = root / "matrices" / method
+        pool_dir = root / "sample_pools" / method
         hm_dir.mkdir(parents=True, exist_ok=True)
         mat_dir.mkdir(parents=True, exist_ok=True)
+        pool_dir.mkdir(parents=True, exist_ok=True)
         stem = f"{dataset}_{trained_motif}"
         heatmap_path = save_overlap_heatmap(
             result.overlap,
@@ -243,6 +266,26 @@ def evaluate_method_task(
     mean_unit_size = float(support.mean_unit_size) if support is not None else float("nan")
     median_unit_size = float(support.median_unit_size) if support is not None else float("nan")
     n_unique_cells = int(len(support.unique_cells)) if support is not None else 0
+    if out_dir is not None:
+        manifest = pd.DataFrame({
+            "unit_id": pool.unit_ids.astype(str),
+            "region_id": pool_regions,
+            "density": dens[pool_pos],
+            "origin": pool.origin,
+            "method": method,
+            "dataset": dataset,
+            "trained_motif": trained_motif,
+            "native_unit": pool.definition.native_unit,
+            "sampling_seed": pool.definition.seed,
+            "target_size": pool.definition.target_size,
+            "high_activation_cap": pool.definition.high_activation_cap,
+        })
+        if support is not None:
+            manifest["unit_size_cells"] = support.unit_sizes
+        # Preserve the exact sampled IDs and draw source for reproducibility.
+        pool_path = pool_dir / f"{stem}_sample_pool.csv"
+        manifest.to_csv(pool_path, index=False)
+        sample_pool_csv = str(pool_path)
 
     spatial_mask = spatial_motif_mask(eval_motifs)
     motif_rows: list[dict] = []
@@ -314,6 +357,7 @@ def evaluate_method_task(
         "heatmap_path": heatmap_path,
         "overlap_csv": overlap_csv,
         "spearman_csv": spearman_csv,
+        "sample_pool_csv": sample_pool_csv,
     }
     return model_row, motif_rows, pool, result
 
@@ -379,12 +423,22 @@ def _prepare_cytocommunity(
     motif: str,
     wins: pd.DataFrame,
     cyto_dir: Path,
+    unsupervised_dir: Path | None = None,
 ) -> tuple[pd.DataFrame, np.ndarray, str] | None:
     df = _load_concat_fold_csvs(cyto_dir / dataset / motif, "fold*_windows.csv")
     if df is None:
-        unsup_path = cyto_dir / f"{dataset}_window_scores.csv"
-        if not unsup_path.is_file():
+        roots = [cyto_dir]
+        if unsupervised_dir is not None and unsupervised_dir != cyto_dir:
+            roots.append(unsupervised_dir)
+        candidates = [
+            root / f"{dataset}_window_scores.csv{suffix}"
+            for root in roots
+            for suffix in (".gz", "")
+        ]
+        unsup_path = next((path for path in candidates if path.is_file()), None)
+        if unsup_path is None:
             return None
+        # pandas infers gzip compression from the suffix used by existing exports.
         df = pd.read_csv(unsup_path)
         df["unit_id"] = _unit_id_series(df)
         df = df.drop_duplicates("unit_id", keep="first").reset_index(drop=True)
@@ -459,6 +513,8 @@ def _prepare_shap(
     if df is None and rf_checkpoint_root is not None and feats is not None:
         rf_dir = rf_checkpoint_root / dataset / motif / "rf"
         if rf_dir.is_dir() and list(rf_dir.glob("fold*.pt")):
+            from benchmark.motifs.shap_mil import load_rf_feature_shap_from_checkpoints
+
             frame = feats.copy()
             frame["region_id"] = frame["region_id"].astype(str)
             frame["window_id"] = frame["window_id"].astype(int)
@@ -524,6 +580,7 @@ def run_prototype_learning(
     protomil_checkpoint_dir: str | Path = DEFAULT_PROTOMIL_CKPT_DIR,
     rf_checkpoint_dir: str | Path | None = DEFAULT_RF_CKPT_DIR,
     cytocommunity_dir: str | Path = DEFAULT_CYTOCOMMUNITY_DIR,
+    cytocommunity_unsupervised_dir: str | Path | None = DEFAULT_CYTOCOMMUNITY_UNSUPERVISED_DIR,
     space_gm_dir: str | Path = DEFAULT_SPACE_GM_DIR,
     shap_dir: str | Path = DEFAULT_SHAP_DIR,
     space_gm_mode: str = "kmeans",
@@ -563,11 +620,18 @@ def run_prototype_learning(
 
     model_rows: list[dict] = []
     motif_rows: list[dict] = []
+    skipped_rows: list[dict] = []
 
     for ds, motifs in by_dataset.items():
         win_path = _resolve_window_file(win_root, ds, label)
         if not win_path.is_file():
             print(f"skip {ds}: missing window motif table {win_path}", flush=True)
+            skipped_rows.append({
+                "dataset": ds,
+                "trained_motif": "",
+                "method": "all",
+                "reason": f"missing window motif table: {win_path}",
+            })
             continue
         wins = pd.read_csv(win_path)
         wins["region_id"] = wins["region_id"].astype(str)
@@ -592,10 +656,17 @@ def run_prototype_learning(
                 prepared = None
                 if method == "protomil":
                     if feats is None or bags is None:
+                        reason = f"missing features ({feat_path}) or bags ({bag_path})"
                         print(
-                            f"skip protomil {ds}/{trained_motif}: missing features ({feat_path}) or bags ({bag_path})",
+                            f"skip protomil {ds}/{trained_motif}: {reason}",
                             flush=True,
                         )
+                        skipped_rows.append({
+                            "dataset": ds,
+                            "trained_motif": trained_motif,
+                            "method": method,
+                            "reason": reason,
+                        })
                         continue
                     prepared = _prepare_protomil(
                         dataset=ds,
@@ -613,6 +684,11 @@ def run_prototype_learning(
                         motif=trained_motif,
                         wins=wins,
                         cyto_dir=Path(cytocommunity_dir),
+                        unsupervised_dir=(
+                            None
+                            if cytocommunity_unsupervised_dir is None
+                            else Path(cytocommunity_unsupervised_dir)
+                        ),
                     )
                 elif method == "space_gm":
                     prepared = _prepare_space_gm(
@@ -640,7 +716,28 @@ def run_prototype_learning(
                     )
 
                 if prepared is None:
-                    print(f"skip {method} {ds}/{trained_motif}: upstream artifacts not found", flush=True)
+                    if method == "protomil":
+                        expected = Path(protomil_checkpoint_dir) / ds / trained_motif / "protomil"
+                    elif method == "cytocommunity":
+                        expected = (
+                            f"{Path(cytocommunity_dir) / ds / trained_motif} or "
+                            f"{cytocommunity_unsupervised_dir}/{ds}_window_scores.csv[.gz]"
+                        )
+                    elif method == "space_gm":
+                        expected = Path(space_gm_dir) / ds / trained_motif
+                    else:
+                        expected = (
+                            f"{Path(shap_dir) / ds / trained_motif} or "
+                            f"{Path(rf_checkpoint_dir) / ds / trained_motif / 'rf'}"
+                        )
+                    reason = f"no compatible upstream artifacts found under {expected}"
+                    print(f"skip {method} {ds}/{trained_motif}: {reason}", flush=True)
+                    skipped_rows.append({
+                        "dataset": ds,
+                        "trained_motif": trained_motif,
+                        "method": method,
+                        "reason": reason,
+                    })
                     continue
 
                 frame, proto_scores, native_unit = prepared
@@ -675,6 +772,16 @@ def run_prototype_learning(
     motif_df = pd.DataFrame(motif_rows)
     model_path = out_root / "model_summary.csv"
     motif_path = out_root / "motif_capture_summary.csv"
+    skipped_path = out_root / "skipped_tasks.csv"
+    pd.DataFrame(
+        skipped_rows,
+        columns=("dataset", "trained_motif", "method", "reason"),
+    ).to_csv(skipped_path, index=False)
+    if not model_rows:
+        raise RuntimeError(
+            "No Prototype Learning tasks were evaluated; see "
+            f"{skipped_path} for the missing inputs."
+        )
     model_df.to_csv(model_path, index=False)
     motif_df.to_csv(motif_path, index=False)
     print(f"wrote {model_path} ({len(model_df)} rows)", flush=True)
@@ -700,6 +807,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--protomil-checkpoint-dir", default=str(DEFAULT_PROTOMIL_CKPT_DIR))
     parser.add_argument("--rf-checkpoint-dir", default=str(DEFAULT_RF_CKPT_DIR))
     parser.add_argument("--cytocommunity-dir", default=str(DEFAULT_CYTOCOMMUNITY_DIR))
+    parser.add_argument(
+        "--cytocommunity-unsupervised-dir",
+        default=str(DEFAULT_CYTOCOMMUNITY_UNSUPERVISED_DIR),
+        help="Fallback directory for existing unsupervised *_window_scores.csv[.gz] files.",
+    )
     parser.add_argument("--space-gm-dir", default=str(DEFAULT_SPACE_GM_DIR))
     parser.add_argument("--shap-dir", default=str(DEFAULT_SHAP_DIR))
     parser.add_argument("--space-gm-mode", choices=("kmeans", "gmm", "leiden"), default="kmeans")
@@ -734,6 +846,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         protomil_checkpoint_dir=args.protomil_checkpoint_dir,
         rf_checkpoint_dir=args.rf_checkpoint_dir or None,
         cytocommunity_dir=args.cytocommunity_dir,
+        cytocommunity_unsupervised_dir=args.cytocommunity_unsupervised_dir or None,
         space_gm_dir=args.space_gm_dir,
         shap_dir=args.shap_dir,
         space_gm_mode=args.space_gm_mode,
