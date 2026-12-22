@@ -23,14 +23,47 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import torch
-import torch.nn.functional as F
 
 from benchmark.data.dataset import RegionData
 from benchmark.models.space_gm_cell import SpaceGMCellModel
 
 def _region_subgraphs(graph: dict) -> list[dict]:
+    prepared = graph.get("_prepared_subgraphs")
+    if prepared is not None:
+        return prepared
+    if "neighborhood_cache" in graph:
+        from benchmark.features.space_gm_cell_graph import materialize_three_hop_subgraphs
+
+        prepared = materialize_three_hop_subgraphs(graph, graph["neighborhood_cache"])
+        graph["_prepared_subgraphs"] = prepared
+        return prepared
     from benchmark.features.space_gm_cell_graph import three_hop_subgraph
+
     return [three_hop_subgraph(graph, center) for center in range(int(graph["x"].shape[0]))]
+
+
+def _masked_prediction_gradient(
+    model: SpaceGMCellModel,
+    subgraphs: list[dict],
+    weight: torch.Tensor,
+    target: torch.Tensor,
+    lam: float,
+    chunk_size: int = 64,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    with torch.no_grad():
+        predicted = model.region_probability(subgraphs, mask=weight)
+        coefficient = (predicted - target) / len(subgraphs)
+
+    gradient = torch.zeros_like(weight)
+    for start in range(0, len(subgraphs), chunk_size):
+        logits = model._batch_subgraph_logits(
+            subgraphs[start:start + chunk_size],
+            mask=weight,
+        )
+        gradient += torch.autograd.grad(logits.sum(), weight)[0]
+    gradient.mul_(coefficient).add_(lam)
+    return predicted, gradient
+
 
 def explain_cells(
     model: SpaceGMCellModel,
@@ -70,9 +103,14 @@ def explain_cells(
         for _step in range(steps):
             optimizer.zero_grad()
             weight = torch.sigmoid(phi)
-            predicted = model.region_probability(subgraphs, mask=weight)
-            loss = F.binary_cross_entropy(predicted, target) + lam * weight.sum()
-            loss.backward()
+            _predicted, gradient = _masked_prediction_gradient(
+                model,
+                subgraphs,
+                weight,
+                target,
+                lam,
+            )
+            weight.backward(gradient)
             for param, _flag in frozen:
                 if param.grad is not None:
                     raise RuntimeError("Frozen SPACE-GM parameters received gradients.")

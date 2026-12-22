@@ -1,4 +1,4 @@
-"""Single-cell window rasterization into simulated RGB images for EVA.
+"""Single-cell window rasterization into simulated RGB images for EVA and DINOv2.
 
 Each non-empty 100 µm x 100 µm square window ``[u_0, u_0 + 100) x [v_0, v_0 + 100)``
 (50 µm step, from ``benchmark.features.window_grid.iter_windows``) is rendered
@@ -12,7 +12,12 @@ onto a 224 x 224 RGB canvas.
 Each cell is drawn as a filled disk of fixed pixel radius ``r_px`` on a uniform
 background using a fixed, shared per-cell-type RGB color ``c(t) in [0, 1]^3``
 (or optionally 3-channel RGB from training-set PCA on biomarker expression),
-then normalized with EVA's pre-training channel mean and standard deviation.
+then channel-normalized.
+
+``rasterize_region_windows`` accepts ``mean`` and ``std``. Defaults are EVA CLIP
+stats so existing EVA callers stay unchanged. DINOv2 callers must override them
+with ImageNet stats ``(0.485, 0.456, 0.406)`` / ``(0.229, 0.224, 0.225)`` from
+``benchmark.models.dinov2_extractor``.
 """
 from __future__ import annotations
 
@@ -244,6 +249,9 @@ def rasterize_region_windows(
         or ``(K, image_size, image_size, 3)`` (if ``normalize=False``), dtype float32.
       - ``meta`` has columns ``window_id, cx_um, cy_um, n_cells`` aligned row-for-row
         with ``images``.
+
+    ``mean`` / ``std`` default to EVA CLIP stats. DINOv2 callers must pass
+    ImageNet stats explicitly.
 
     # TODO: reuse ``benchmark.motifs.detect.coordinates_um(region)`` for ``(u_i, v_i)``.
     # TODO: reuse ``benchmark.features.window_grid.iter_windows(region, window_size_um,

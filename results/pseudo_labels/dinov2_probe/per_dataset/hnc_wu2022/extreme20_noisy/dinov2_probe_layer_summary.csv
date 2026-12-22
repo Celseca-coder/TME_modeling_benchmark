@@ -1,0 +1,9 @@
+dataset,motif,feature_group,method,layer,n_windows,n_labeled,auroc_window_mean,precision_at_20,score_top20_mean,labeled_prev,n_regions_scored,n_folds,pass_window,pass_precision_at_20
+hnc_wu2022,cd8_clustering,dinov2:vit_base_patch14_dinov2.lvd142m|pool=cls|color=cell_type,dinov2_probe_layer3,3,42713,5875,0.4941216770806137,0.48197429706440653,0.6763361010269656,0.505913461257301,124,5,False,False
+hnc_wu2022,cd8_clustering,dinov2:vit_base_patch14_dinov2.lvd142m|pool=cls|color=cell_type,dinov2_probe_layer6,6,42713,5875,0.5333354965889795,0.5377748618300513,0.6726801585987324,0.505913461257301,124,5,False,False
+hnc_wu2022,cd8_clustering,dinov2:vit_base_patch14_dinov2.lvd142m|pool=cls|color=cell_type,dinov2_probe_layer9,9,42713,5875,0.5332667502108732,0.5447060079391098,0.6848715544487235,0.505913461257301,124,5,False,False
+hnc_wu2022,cd8_clustering,dinov2:vit_base_patch14_dinov2.lvd142m|pool=cls|color=cell_type,dinov2_probe_layer12,12,42713,5875,0.5421445750438547,0.5575286070903628,0.6761236643627103,0.505913461257301,124,5,False,False
+hnc_wu2022,immune_exclusion,dinov2:vit_base_patch14_dinov2.lvd142m|pool=cls|color=cell_type,dinov2_probe_layer3,3,45840,6022,0.5403072638422562,0.6081648582770761,0.6932631488987588,0.5738305464427919,102,5,False,False
+hnc_wu2022,immune_exclusion,dinov2:vit_base_patch14_dinov2.lvd142m|pool=cls|color=cell_type,dinov2_probe_layer6,6,45840,6022,0.5281873104765459,0.5959894876886377,0.699840345663393,0.5738305464427919,102,5,False,False
+hnc_wu2022,immune_exclusion,dinov2:vit_base_patch14_dinov2.lvd142m|pool=cls|color=cell_type,dinov2_probe_layer9,9,45840,6022,0.537531066073427,0.6003319012626867,0.6623397665753619,0.5738305464427919,102,5,False,False
+hnc_wu2022,immune_exclusion,dinov2:vit_base_patch14_dinov2.lvd142m|pool=cls|color=cell_type,dinov2_probe_layer12,12,45840,6022,0.49921448337471463,0.5688607532547689,0.6508029940365295,0.5738305464427919,102,5,False,False

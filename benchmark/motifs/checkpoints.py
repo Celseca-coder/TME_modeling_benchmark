@@ -345,4 +345,62 @@ def eva_probe_tag_matches(
             return False
     return True
 
+#依旧用于打包
+def dinov2_probe_payload(
+    probes_by_layer: dict[int, object],
+    *,
+    model_name: str,
+    pool: str,
+    color_mode: str,
+) -> dict:
+    """Linear probe weights ``(w_k, b_k)`` per probed DINOv2 layer for one fold."""
+    return {
+        "kind": "dinov2_probe",
+        "score": "probe",
+        "model_name": str(model_name),
+        "pool": str(pool),
+        "color_mode": str(color_mode),
+        "probed_layers": sorted(int(k) for k in probes_by_layer),
+        "probes": {
+            int(k): probe.to_payload(int(k))
+            for k, probe in probes_by_layer.items()
+        },
+    }
 
+
+def dinov2_probe_tag_matches(
+    directory: str | Path | None,
+    *,
+    model_name: str | None = None,
+    probed_layers: tuple[int, ...] | list[int] | None = None,
+    pool: str | None = None,
+    color_mode: str | None = None,
+) -> bool:
+    """True when ``fold*.pt`` matches this DINOv2 + Embedding Probe configuration."""
+    if directory is None:
+        return False
+    files = sorted(Path(directory).glob("fold*.pt"))
+    if not files:
+        return False
+    try:
+        try:
+            payload = torch.load(files[0], map_location="cpu", weights_only=False)
+        except TypeError:
+            payload = torch.load(files[0], map_location="cpu")
+    except Exception:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("kind") != "dinov2_probe" or payload.get("score") != "probe":
+        return False
+    if model_name is not None and payload.get("model_name") != str(model_name):
+        return False
+    if pool is not None and payload.get("pool") != str(pool):
+        return False
+    if color_mode is not None and payload.get("color_mode") != str(color_mode):
+        return False
+    if probed_layers is not None:
+        saved = set(int(k) for k in payload.get("probed_layers", []))
+        if not {int(k) for k in probed_layers}.issubset(saved):
+            return False
+    return True

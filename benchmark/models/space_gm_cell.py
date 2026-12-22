@@ -144,6 +144,21 @@ class SpaceGMCellModel(nn.Module):
             raise ValueError("SpaceGMCellModel needs at least one labeled region.")
         optimizer = torch.optim.Adam(self.parameters(), lr=1e-3)
         self.train()
+        if all("neighborhood_cache" in graph for graph, _ in pairs):
+            from benchmark.features.space_gm_cell_graph import materialize_three_hop_subgraphs
+
+            prepared = []
+            for graph, label in pairs:
+                subgraphs = graph.get("_prepared_subgraphs")
+                if subgraphs is None:
+                    subgraphs = materialize_three_hop_subgraphs(graph, graph["neighborhood_cache"])
+                    graph["_prepared_subgraphs"] = subgraphs
+                usable = [(subgraph, label) for subgraph in subgraphs if subgraph["C"].shape[0] > 0]
+                prepared.append(usable)
+            for _epoch in range(self.epochs):
+                for usable in prepared:
+                    self._fit_batches(usable, batch_size=batch_size, optimizer=optimizer)
+            return self
         for _epoch in range(self.epochs):
             for graph, label in pairs:
                 n_cells = int(graph["x"].shape[0])
@@ -170,21 +185,67 @@ class SpaceGMCellModel(nn.Module):
         for _epoch in range(epochs):
             for start in range(0, len(usable), batch_size):
                 batch = usable[start:start + batch_size]
-                optimizer.zero_grad()
-                losses = []
-                for graph, label in batch:
-                    features = torch.tensor(graph["C"], dtype=torch.float32, device=self.device)
-                    edges = torch.tensor(graph["edge_index"], dtype=torch.int64, device=self.device)
-                    target = torch.tensor(label, dtype=torch.float32, device=self.device)
-                    losses.append(
-                        nn.functional.binary_cross_entropy_with_logits(
-                            self.subgraph_logit(features, edges), target,
-                        )
-                    )
-                if not losses:
+                if not batch:
                     continue
-                torch.stack(losses).mean().backward()
+                optimizer.zero_grad()
+                logits = self._batch_subgraph_logits([graph for graph, _ in batch])
+                targets = torch.tensor(
+                    [label for _, label in batch],
+                    dtype=torch.float32,
+                    device=self.device,
+                )
+                loss = nn.functional.binary_cross_entropy_with_logits(logits, targets)
+                loss.backward()
                 optimizer.step()
+
+    def _batch_subgraph_logits(
+        self,
+        graphs: list[dict],
+        mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Run independent subgraphs together using a block-diagonal adjacency."""
+        feature_parts = []
+        edge_parts = []
+        graph_id_parts = []
+        mask_parts = []
+        node_offset = 0
+        for graph_id, graph in enumerate(graphs):
+            features = torch.as_tensor(graph["C"], dtype=torch.float32, device=self.device)
+            edges = torch.as_tensor(graph["edge_index"], dtype=torch.int64, device=self.device)
+            feature_parts.append(features)
+            if edges.numel():
+                edge_parts.append(edges + node_offset)
+            graph_id_parts.append(torch.full(
+                (features.shape[0],),
+                graph_id,
+                dtype=torch.int64,
+                device=self.device,
+            ))
+            if mask is not None:
+                global_index = torch.as_tensor(
+                    graph["global_index"], dtype=torch.int64, device=mask.device,
+                )
+                mask_parts.append(mask[global_index])
+            node_offset += int(features.shape[0])
+
+        features = torch.cat(feature_parts, dim=0)
+        edge_index = torch.cat(edge_parts, dim=1) if edge_parts else torch.empty(
+            (2, 0), dtype=torch.int64, device=self.device,
+        )
+        graph_ids = torch.cat(graph_id_parts, dim=0)
+        node_mask = torch.cat(mask_parts, dim=0) if mask_parts else None
+        hidden = self.embed(features, node_mask)
+        for conv in self.convs:
+            hidden = torch.relu(conv(hidden, edge_index))
+        pooled = torch.zeros(
+            (len(graphs), hidden.shape[1]),
+            dtype=hidden.dtype,
+            device=self.device,
+        )
+        pooled.index_add_(0, graph_ids, hidden)
+        counts = torch.bincount(graph_ids, minlength=len(graphs)).to(hidden.dtype)
+        pooled = pooled / counts.reshape(-1, 1)
+        return self.mlp(pooled).reshape(-1)
 
     def region_probability(self, subgraphs: list[dict], mask: torch.Tensor | None = None) -> torch.Tensor:
         """Evaluation score of one region. Detach this before the explainer loss.
@@ -194,19 +255,14 @@ class SpaceGMCellModel(nn.Module):
         #       m_k in every subgraph that contains it. None means an unmasked forward.
         """
         self.eval()
-        logits = []
-        track = mask is not None and mask.requires_grad
+        usable = [graph for graph in subgraphs if graph["C"].shape[0] > 0]
+        track = mask is not None and mask.requires_grad and torch.is_grad_enabled()
         context = torch.enable_grad() if track else torch.no_grad()
         with context:
-            for graph in subgraphs:
-                if graph["C"].shape[0] == 0:
-                    continue
-                local = None
-                if mask is not None:
-                    local = mask[torch.as_tensor(graph["global_index"], device=mask.device)]
-                features = torch.tensor(graph["C"], dtype=torch.float32, device=self.device)
-                edges = torch.tensor(graph["edge_index"], dtype=torch.int64, device=self.device)
-                logits.append(self.subgraph_logit(features, edges, local))
-        if not logits:
+            logits = [
+                self._batch_subgraph_logits(usable[start:start + 64], mask=mask)
+                for start in range(0, len(usable), 64)
+            ]
+        if not usable:
             return torch.tensor(float("nan"), device=self.device)
-        return torch.sigmoid(torch.stack(logits).mean())
+        return torch.sigmoid(torch.cat(logits).mean())

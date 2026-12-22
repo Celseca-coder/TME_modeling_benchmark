@@ -15,7 +15,8 @@ pixels of ``i`` (75.5 μm at the CODEX default 0.3775 μm per pixel).
 """
 from __future__ import annotations
 
-from collections import deque
+import hashlib
+from pathlib import Path
 
 import numpy as np
 from scipy.spatial import Delaunay, QhullError
@@ -172,3 +173,121 @@ def three_hop_subgraph(
         "center_local": int(local[int(center)]),
         "global_index": global_index,
     }
+
+# 三跳子图
+def precompute_three_hop_subgraphs(graph: dict) -> dict[str, np.ndarray]:
+    """Pack every cell-centered neighborhood, building the adjacency only once."""
+    features = graph["x"]
+    edges = graph["edge_index"]
+    coordinates = graph["coordinates_px"]
+    n_cells = int(features.shape[0])
+    neighbors: list[list[int]] = [[] for _ in range(n_cells)]
+    if edges.size:
+
+        
+        for source, target in edges.T:
+            neighbors[int(source)].append(int(target))
+
+    node_parts: list[np.ndarray] = []
+    edge_parts: list[np.ndarray] = []
+    node_offsets = [0]
+    edge_offsets = [0]
+    for center in range(n_cells):
+        seen = {center}
+        frontier = [center]
+        for _ in range(SUBGRAPH_HOPS):
+            next_frontier: list[int] = []
+            for node in frontier:
+                for other in neighbors[node]:
+                    if other not in seen:
+                        seen.add(other)
+                        next_frontier.append(other)
+            frontier = next_frontier
+        origin = coordinates[center]
+        kept = np.asarray([
+            node for node in sorted(seen)
+            if float(np.linalg.norm(coordinates[node] - origin)) < SUBGRAPH_RADIUS_PX
+        ], dtype=np.int32)
+        if center not in kept:
+            kept = np.sort(np.append(kept, center))
+        local = {int(node): index for index, node in enumerate(kept)}
+        local_edges = [
+            (local[node], local[target])
+            for node in kept.tolist()
+            for target in neighbors[node]
+            if target in local
+        ]
+        node_parts.append(kept)
+        edge_parts.append(
+            np.asarray(local_edges, dtype=np.int32).T
+            if local_edges else np.empty((2, 0), dtype=np.int32)
+        )
+        node_offsets.append(node_offsets[-1] + len(kept))
+        edge_offsets.append(edge_offsets[-1] + len(local_edges))
+
+    return {
+        "global_index": np.concatenate(node_parts) if node_parts else np.empty(0, dtype=np.int32),
+        "node_offsets": np.asarray(node_offsets, dtype=np.int64),
+        "edge_index": np.concatenate(edge_parts, axis=1) if edge_parts else np.empty((2, 0), dtype=np.int32),
+        "edge_offsets": np.asarray(edge_offsets, dtype=np.int64),
+    }
+
+# 打包还原成模型能用的子图列表
+def materialize_three_hop_subgraphs(graph: dict, cache: dict[str, np.ndarray]) -> list[dict]:
+    """Attach type ids to cached topology; all other masked feature columns are zero."""
+    nodes = cache["global_index"]
+    node_offsets = cache["node_offsets"]
+    edges = cache["edge_index"]
+    edge_offsets = cache["edge_offsets"]
+    return [
+        {
+            "C": graph["x"][nodes[node_offsets[index]:node_offsets[index + 1]], :1],
+            "edge_index": edges[:, edge_offsets[index]:edge_offsets[index + 1]],
+            "center_local": int(np.searchsorted(
+                nodes[node_offsets[index]:node_offsets[index + 1]], index,
+            )),
+            "global_index": nodes[node_offsets[index]:node_offsets[index + 1]],
+        }
+        for index in range(len(node_offsets) - 1)
+    ]
+
+
+def neighborhood_signature(coordinates_px: np.ndarray) -> str:
+    coordinates = np.ascontiguousarray(
+        np.asarray(coordinates_px, dtype=np.float32),
+        dtype=np.float64,
+    )
+    digest = hashlib.sha256()
+    digest.update(f"{SUBGRAPH_HOPS}:{SUBGRAPH_RADIUS_PX}".encode("ascii"))
+    digest.update(coordinates.tobytes())
+    return digest.hexdigest()
+
+
+def neighborhood_cache_path(cache_dir: str | Path, dataset: str, region_id: str) -> Path:
+    region_key = hashlib.sha256(str(region_id).encode("utf-8")).hexdigest()[:24]
+    return Path(cache_dir) / dataset / f"{region_key}.npz"
+
+
+def save_neighborhood_cache(path: str | Path, graph: dict) -> None:
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    packed = precompute_three_hop_subgraphs(graph)
+    temporary = destination.with_name(destination.name + ".tmp.npz")
+    np.savez_compressed(
+        temporary,
+        signature=np.asarray(neighborhood_signature(graph["coordinates_px"])),
+        **packed,
+    )
+    temporary.replace(destination)
+
+
+def load_neighborhood_cache(path: str | Path, coordinates_px: np.ndarray) -> dict[str, np.ndarray]:
+    source = Path(path)
+    if not source.is_file():
+        raise FileNotFoundError(f"Missing SPACE-GM neighborhood cache: {source}")
+    with np.load(source, allow_pickle=False) as packed:
+        signature = str(packed["signature"].item())
+        expected = neighborhood_signature(coordinates_px)
+        if signature != expected:
+            raise ValueError(f"Stale SPACE-GM neighborhood cache: {source}")
+        return {key: packed[key] for key in ("global_index", "node_offsets", "edge_index", "edge_offsets")}

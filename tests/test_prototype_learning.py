@@ -7,9 +7,18 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import torch
 
 from benchmark.data.dataset import RegionData
-from benchmark.features.space_gm_cell_graph import build_region_graph
+from benchmark.features.space_gm_cell_graph import (
+    build_region_graph,
+    load_neighborhood_cache,
+    materialize_three_hop_subgraphs,
+    neighborhood_cache_path,
+    precompute_three_hop_subgraphs,
+    save_neighborhood_cache,
+    three_hop_subgraph,
+)
 from benchmark.models.forest import RandomForestModel
 from benchmark.models.protomil import N_PROTO, ProtoMILModel
 from benchmark.models.space_gm_cell import SpaceGMCellModel
@@ -42,7 +51,11 @@ from benchmark.motifs.prototype_learning import (
     top_fraction_mask,
 )
 from benchmark.motifs.shap_mil import feature_shap_vectors, load_rf_feature_shap_from_checkpoints
-from benchmark.motifs.space_gm_explainer import cell_embeddings, window_embeddings
+from benchmark.motifs.space_gm_explainer import (
+    _masked_prediction_gradient,
+    cell_embeddings,
+    window_embeddings,
+)
 from scripts.eval_prototype_learning import run_prototype_learning
 
 
@@ -461,6 +474,78 @@ class UpstreamArtifactsTest(unittest.TestCase):
         self.assertIn("attribution", w_emb.columns)
         for j in range(8):
             self.assertIn(f"emb_{j}", w_emb.columns)
+
+    def test_space_gm_neighborhood_cache_matches_direct_subgraphs(self):
+        coords = np.array([
+            [10.123456, 10.891234],
+            [20.456789, 15.678912],
+            [30.789123, 25.456789],
+            [120.234567, 120.345678],
+            [130.567891, 125.234567],
+        ], dtype=np.float64)
+        graph = build_region_graph(
+            coords,
+            np.array([0, 1, 0, 1, 0], dtype=np.float32),
+            np.ones((5, 2), dtype=np.float32),
+            np.zeros((5, 0), dtype=np.float32),
+            microns_per_pixel=1.0,
+        )
+        packed = precompute_three_hop_subgraphs(graph)
+        cached = materialize_three_hop_subgraphs(graph, packed)
+        for center, cached_subgraph in enumerate(cached):
+            direct = three_hop_subgraph(graph, center)
+            self.assertTrue(np.array_equal(cached_subgraph["C"], direct["C"][:, :1]))
+            self.assertTrue(np.array_equal(cached_subgraph["edge_index"], direct["edge_index"]))
+            self.assertTrue(np.array_equal(cached_subgraph["global_index"], direct["global_index"]))
+            self.assertEqual(cached_subgraph["center_local"], direct["center_local"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = neighborhood_cache_path(tmp, "bc_jackson2020", "region/0")
+            save_neighborhood_cache(path, graph)
+            restored = load_neighborhood_cache(path, coords)
+            self.assertTrue(np.array_equal(restored["global_index"], packed["global_index"]))
+            with self.assertRaises(ValueError):
+                load_neighborhood_cache(path, coords + 1)
+
+        graph["neighborhood_cache"] = restored
+        model = SpaceGMCellModel(n_types=2, n_extra=4, emb_dim=8, n_layers=1)
+        model.epochs = 1
+        model.fit_regions([graph], np.array([1.0], dtype=np.float32))
+        self.assertEqual(len(graph["_prepared_subgraphs"]), len(coords))
+        model.eval()
+        samples = graph["_prepared_subgraphs"][:2]
+        direct = [three_hop_subgraph(graph, center) for center in range(2)]
+        with torch.no_grad():
+            expected = torch.stack([
+                model.subgraph_logit(
+                    torch.as_tensor(sample["C"], dtype=torch.float32, device=model.device),
+                    torch.as_tensor(sample["edge_index"], dtype=torch.int64, device=model.device),
+                )
+                for sample in direct
+            ])
+            actual = model._batch_subgraph_logits(samples)
+        self.assertTrue(torch.allclose(actual, expected, atol=1e-6))
+
+        target = model.region_probability(direct).detach()
+        lam = 1e-2
+        phi_full = torch.linspace(-0.2, 0.2, len(coords), device=model.device, requires_grad=True)
+        weight_full = torch.sigmoid(phi_full)
+        predicted_full = model.region_probability(direct, mask=weight_full)
+        loss = torch.nn.functional.binary_cross_entropy(predicted_full, target) + lam * weight_full.sum()
+        grad_full = torch.autograd.grad(loss, phi_full)[0]
+
+        phi_chunked = phi_full.detach().clone().requires_grad_(True)
+        weight_chunked = torch.sigmoid(phi_chunked)
+        _, grad_weight = _masked_prediction_gradient(
+            model,
+            direct,
+            weight_chunked,
+            target,
+            lam,
+            chunk_size=2,
+        )
+        grad_chunked = torch.autograd.grad(weight_chunked, phi_chunked, grad_weight)[0]
+        self.assertTrue(torch.allclose(grad_chunked, grad_full, atol=1e-6, rtol=1e-5))
 
     def test_rf_feature_shap_from_checkpoints(self):
         rng = np.random.default_rng(11)

@@ -12,7 +12,9 @@ This entry is not part of ``--method all``. It does not call
 ``benchmark.models.space_gm.SpaceGMClassifier`` and does not load
 ``model_results/SPACE_GM_pseudo``.
 
-    python scripts/eval_space_gm_cell_explainer.py --epochs 50 --steps 50
+    python scripts/precompute_space_gm_cell_neighborhoods.py --out-dir /path/to/cache
+    python scripts/eval_space_gm_cell_explainer.py --epochs 50 --steps 50 \
+        --neighborhood-cache-dir /path/to/cache
 """
 from __future__ import annotations
 
@@ -27,7 +29,11 @@ import torch
 _CODE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_CODE))
 
-from benchmark.features.space_gm_cell_graph import build_region_graph  # noqa: E402
+from benchmark.features.space_gm_cell_graph import (  # noqa: E402
+    build_region_graph,
+    load_neighborhood_cache,
+    neighborhood_cache_path,
+)
 from benchmark.models.space_gm_cell import SpaceGMCellModel  # noqa: E402
 from benchmark.motifs.source_select import SELECTED_MOTIF_SOURCES  # noqa: E402
 from benchmark.motifs.space_gm_explainer import (  # noqa: E402
@@ -54,7 +60,14 @@ def _type_vocabulary(packs: dict, region_ids: list[str]) -> dict[str, int]:
     return {name: index for index, name in enumerate(names)}
 
 
-def _region_graph(pack: dict, vocabulary: dict[str, int], n_markers: int) -> dict:
+def _region_graph(
+    pack: dict,
+    vocabulary: dict[str, int],
+    n_markers: int,
+    dataset: str | None = None,
+    region_id: str | None = None,
+    neighborhood_cache_dir: str | None = None,
+) -> dict:
     region = pack["region"]
     coordinates = region.coordinates[["x", "y"]].to_numpy(np.float64)
     n_cells = int(coordinates.shape[0])
@@ -73,13 +86,19 @@ def _region_graph(pack: dict, vocabulary: dict[str, int], n_markers: int) -> dic
             fixed[:, :width] = biomarkers[:, :width]
         biomarkers = fixed
     composition = np.zeros((n_cells, 0), dtype=np.float32)
-    return build_region_graph(
+    graph = build_region_graph(
         coordinates,
         type_ids,
         biomarkers,
         composition,
         microns_per_pixel=float(region.microns_per_pixel),
     )
+    if neighborhood_cache_dir is not None:
+        if dataset is None or region_id is None:
+            raise ValueError("dataset and region_id are required to load neighborhood caches.")
+        cache_path = neighborhood_cache_path(neighborhood_cache_dir, dataset, region_id)
+        graph["neighborhood_cache"] = load_neighborhood_cache(cache_path, coordinates)
+    return graph
 
 
 def _load_model(path: Path, n_types: int, n_extra: int) -> SpaceGMCellModel | None:
@@ -124,10 +143,18 @@ def evaluate_task(packs, n_markers, bags, windows, dataset, motif, args, out_dir
     if not folds:
         print(f"skip {dataset} {motif}: no patient fold", flush=True)
         return {}
+    fold_pairs = list(enumerate(folds))
+    requested_folds = getattr(args, "fold_ids", None)
+    if requested_folds is not None:
+        invalid = sorted(set(requested_folds) - {fold_id for fold_id, _ in fold_pairs})
+        if invalid:
+            raise ValueError(f"Invalid fold ids for {dataset} {motif}: {invalid}")
+        requested = set(requested_folds)
+        fold_pairs = [(fold_id, split) for fold_id, split in fold_pairs if fold_id in requested]
     task_dir = out_dir / dataset / motif
     task_dir.mkdir(parents=True, exist_ok=True)
     fold_rows = []
-    for fold_id, (train_regions, test_regions) in enumerate(folds):
+    for fold_id, (train_regions, test_regions) in fold_pairs:
         score_path = task_dir / f"fold{fold_id}_windows.csv"
         emb_path = task_dir / f"fold{fold_id}_embeddings.csv"
         export_embeddings = bool(getattr(args, "export_embeddings", True))
@@ -145,7 +172,14 @@ def evaluate_task(packs, n_markers, bags, windows, dataset, motif, args, out_dir
                 if loaded_model is not None:
                     emb_frames = []
                     for region_id in test_ids:
-                        graph = _region_graph(packs[region_id], vocabulary, n_markers)
+                        graph = _region_graph(
+                            packs[region_id],
+                            vocabulary,
+                            n_markers,
+                            dataset,
+                            region_id,
+                            args.neighborhood_cache_dir,
+                        )
                         if int(graph["x"].shape[0]) == 0:
                             continue
                         emb = cell_embeddings(loaded_model, graph)
@@ -171,12 +205,20 @@ def evaluate_task(packs, n_markers, bags, windows, dataset, motif, args, out_dir
         vocabulary = _type_vocabulary(packs, train_ids)
         n_types = max(len(vocabulary), 1)
         n_extra = int(n_markers) + 2
-        graphs = {
-            region_id: _region_graph(packs[region_id], vocabulary, n_markers)
-            for region_id in train_ids + test_ids
-        }
         ckpt = task_dir / f"fold{fold_id}_model.pt"
         model = None if args.rerun else _load_model(ckpt, n_types, n_extra)
+        graph_ids = train_ids + test_ids if model is None else test_ids
+        graphs = {
+            region_id: _region_graph(
+                packs[region_id],
+                vocabulary,
+                n_markers,
+                dataset,
+                region_id,
+                args.neighborhood_cache_dir,
+            )
+            for region_id in graph_ids
+        }
         if model is None:
             train_graphs = [graphs[region_id] for region_id in train_ids]
             train_labels = np.asarray([float(y_r.get(region_id, np.nan)) for region_id in train_ids])
@@ -259,6 +301,8 @@ def main() -> None:
     parser.add_argument("--data-root", default=DATA_ROOT)
     parser.add_argument("--datasets", nargs="*", default=None)
     parser.add_argument("--motifs", nargs="*", default=None)
+    parser.add_argument("--fold-ids", nargs="+", type=int)
+    parser.add_argument("--neighborhood-cache-dir")
     parser.add_argument("--rerun", action="store_true")
     parser.add_argument(
         "--no-export-embeddings",

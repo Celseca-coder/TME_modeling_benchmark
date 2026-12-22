@@ -1,0 +1,5 @@
+dataset,motif,feature_group,method,layer,n_windows,n_labeled,auroc_window_mean,precision_at_20,score_top20_mean,labeled_prev,n_regions_scored,n_folds,pass_window,pass_precision_at_20
+tnbc_wang2023,cd8_high,dinov2:vit_base_patch14_dinov2.lvd142m|pool=cls|color=cell_type,dinov2_probe_layer3,3,75495,74271,0.69741499184828,0.6752489653638738,0.702173838486246,0.49558666603011164,765,5,True,False
+tnbc_wang2023,cd8_high,dinov2:vit_base_patch14_dinov2.lvd142m|pool=cls|color=cell_type,dinov2_probe_layer6,6,75495,74271,0.7224699064185256,0.6931684456383874,0.7146991478587321,0.49558666603011164,765,5,True,False
+tnbc_wang2023,cd8_high,dinov2:vit_base_patch14_dinov2.lvd142m|pool=cls|color=cell_type,dinov2_probe_layer9,9,75495,74271,0.7159647821163408,0.687457439342519,0.722169993674697,0.49558666603011164,765,5,True,False
+tnbc_wang2023,cd8_high,dinov2:vit_base_patch14_dinov2.lvd142m|pool=cls|color=cell_type,dinov2_probe_layer12,12,75495,74271,0.7068772068891835,0.6840890194089497,0.7143250015709283,0.49558666603011164,765,5,True,False
